@@ -1,0 +1,53 @@
+appId: com.xiaofeiyu.shuake
+productName: XiaoFeiYu
+copyright: Copyright © 2026 XiaoFeiYu
+publish:
+  provider: github
+  owner: your-name
+  repo: xiaofeiyu
+
+directories:
+  app: release/app
+  output: release/out
+  # 注意：electron-builder 认的 projectDir 是仓库根（因为 pnpm-lock），
+  # buildResources 相对它解析，不能写 "build"
+  buildResources: packages/desktop/build
+
+# asar 关掉：core 是子进程，用 ELECTRON_RUN_AS_NODE 直接跑磁盘上的 server.js
+asar: false
+electronVersion: 45.5.0
+# 直接用 pnpm 装好的 electron，别每次打包都联网下载（这机器 TLS 经常被掐）
+electronDist: packages/desktop/node_modules/electron/dist
+npmRebuild: false
+compression: normal
+
+files:
+  - main/**/*
+  - renderer/**/*
+  - core/**/*
+  - package.json
+  - node_modules/**/*
+
+extraResources:
+  - from: vendor/browser
+    to: browser
+    filter:
+      - "**/*"
+  - from: packages/desktop/build
+    to: build
+    filter:
+      - "tray.png"
+      - "icon.png"
+      - "icon.ico"
+
+win:
+  target:
+    - portable
+  # 相对 buildResources（packages/desktop/build），写成 icon.ico 就行；
+  # 之前写 build/icon.ico 会被解析成 packages/desktop/build/build/icon.ico → 找不到 → 退回 Electron 默认图标
+  icon: icon.ico
+  artifactName: XiaoFeiYu-${version}.exe
+
+portable:
+  artifactName: XiaoFeiYu-${version}.exe
+  requestExecutionLevel: user
