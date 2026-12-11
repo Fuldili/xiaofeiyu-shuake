@@ -1,0 +1,52 @@
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Ensure electron binary
+        shell: pwsh
+        run: |
+          $dist = "packages/desktop/node_modules/electron/dist"
+          if (-not (Test-Path $dist)) {
+            $mod = Get-ChildItem "node_modules/.pnpm" -Directory -Filter "electron@*" | Select-Object -First 1
+            Write-Host "electron postinstall was skipped, running $($mod.FullName)/node_modules/electron/install.js"
+            node "$($mod.FullName)/node_modules/electron/install.js"
+          }
+          if (-not (Test-Path $dist)) { throw "electron dist still missing" }
+          Write-Host "electron dist ok"
+
+      - name: Build
+        run: pnpm build
+
+      - name: Stage app
+        run: node scripts/build-app.mjs
+
+      - name: Package
+        run: pnpm exec electron-builder --config electron-builder.yml --win portable --publish never
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: XiaoFeiYu-windows
+          path: release/out/*.exe
+          if-no-files-found: error

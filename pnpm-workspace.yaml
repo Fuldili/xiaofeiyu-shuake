@@ -1,0 +1,11 @@
+packages:
+  - "packages/*"
+
+# pnpm 10+ 默认拦截依赖的构建脚本；这些必须跑 postinstall 才有二进制
+onlyBuiltDependencies:
+  - electron
+  - esbuild
+  - electron-winstaller
+
+# 被拦截的构建脚本只告警、不再让 install 直接失败（CI 里很关键）
+strictDepBuilds: false
