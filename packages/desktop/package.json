@@ -1,0 +1,26 @@
+{
+  "name": "@cp/desktop",
+  "version": "1.0.0",
+  "private": true,
+  "main": "main/main.cjs",
+  "scripts": {
+    "dev": "node dev.mjs",
+    "build": "vite build",
+    "start": "electron .",
+    "typecheck": "tsc -p renderer/tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@cp/core": "workspace:*",
+    "@cp/shared": "workspace:*",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "electron": "^45.5.0",
+    "typescript": "^5.9.2",
+    "vite": "^8.4.0"
+  },
+  "type": "module"
+}
