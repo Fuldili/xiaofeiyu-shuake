@@ -1,0 +1,20 @@
+{
+  "name": "@cp/core",
+  "version": "0.0.1",
+  "private": true,
+  "main": "dist/server.js",
+  "types": "dist/server.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "cli": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@cp/shared": "workspace:*",
+    "playwright-core": "^1.65.1"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.2",
+    "@types/node": "^24.0.0"
+  }
+}
