@@ -1,0 +1,260 @@
+/**
+ * 跨进程共享的类型与协议。
+ * 这个包必须保持零运行时依赖：Electron 主进程（CJS）、core（CJS）、渲染进程（Vite）都直接引用它。
+ */
+
+export type PlatformId = 'yuketang' | 'chaoxing';
+
+export interface PlatformMeta {
+  id: PlatformId;
+  name: string;
+  short: string;
+  homeUrl: string;
+  loginUrl: string;
+  accent: string;
+}
+
+export const PLATFORMS: PlatformMeta[] = [
+  {
+    id: 'yuketang', name: '雨课堂', short: '雨',
+    homeUrl: 'https://www.yuketang.cn/v2/web/index',
+    loginUrl: 'https://www.yuketang.cn/web?next=/v2/web/index&type=3',
+    accent: '#4c8dff',
+  },
+  {
+    id: 'chaoxing', name: '学习通', short: '超',
+    homeUrl: 'https://i.chaoxing.com',
+    loginUrl: 'https://passport2.chaoxing.com/login',
+    accent: '#2fbf71',
+  },
+];
+
+export function platformMeta(id: PlatformId): PlatformMeta {
+  const hit = PLATFORMS.find(p => p.id === id);
+  if (!hit) throw new Error('unknown platform: ' + id);
+  return hit;
+}
+
+/* ---------------- 课表 ---------------- */
+
+export interface CourseProgress {
+  done: number;
+  total: number;
+  pct: number;
+}
+
+/** 课程级限制，来自平台下发的课程配置（学习通 cards 的 rt / playingCapture / randomFaceCaptureTimeList） */
+export type CourseFlag =
+  | 'rate-2x'        // 该课程锁 2x
+  | 'face-capture'   // 开启随机人脸抓拍，节点需要人工确认
+  | 'drag-allowed'
+  | 'ended';         // 课程已结束
+
+export interface CourseRef {
+  platform: PlatformId;
+  /** 平台内稳定唯一键 */
+  id: string;
+  name: string;
+  teacher?: string;
+  /** 开课时间（ISO 日期），有的话用来排「最新开课优先」 */
+  startedAt?: string;
+  progress?: CourseProgress;
+  flags: CourseFlag[];
+  /** 引擎原样使用的定位参数：courseid / clazzid / cpi / classroomId ... */
+  ref: Record<string, string>;
+}
+
+export interface Catalog {
+  platform: PlatformId;
+  account: string;
+  fetchedAt: string;
+  courses: CourseRef[];
+}
+
+/** 课表缓存 + 登录态摘要，供 UI 首屏直接渲染 */
+export interface AccountInfo {
+  id: string;
+  label?: string;
+}
+
+export interface PlatformState {
+  platform: PlatformId;
+  loggedIn: boolean;
+  account?: string;
+  /** 已保存的账号（多账号） */
+  accounts?: AccountInfo[];
+  activeAccount?: string;
+  /** 浏览器进程是否开着（和登录态无关） */
+  running?: boolean;
+  catalog?: Catalog;
+  catalogAt?: string;
+  error?: string;
+}
+
+/* ---------------- 任务 ---------------- */
+
+export type TaskState =
+  | 'queued' | 'preparing' | 'running' | 'paused' | 'suspended'
+  | 'verifying' | 'done' | 'partial' | 'failed' | 'aborted';
+
+export type NodeState =
+  | 'pending' | 'locate' | 'playing' | 'reading'
+  | 'awaiting-human' | 'done' | 'skipped' | 'failed';
+
+export interface NodeProgress {
+  knowledgeId: string;
+  title: string;
+  state: NodeState;
+  /** 0..1 */
+  ratio: number;
+  detail?: string;
+}
+
+export interface TaskProgress {
+  taskId: string;
+  platform: PlatformId;
+  courseId: string;
+  courseName: string;
+  state: TaskState;
+  /** 已用毫秒 */
+  elapsedMs: number;
+  /** 预估剩余毫秒，null 表示还没有可靠估计 */
+  etaMs: number | null;
+  currentNode?: NodeProgress;
+  nodesTotal: number;
+  nodesDone: number;
+  nodesSkipped: number;
+  nodesFailed: number;
+  message?: string;
+}
+
+/* ---------------- 进程信息 ---------------- */
+
+export interface BrowserInfo {
+  path: string;
+  kind: 'chrome' | 'edge';
+  source: string;
+  /** 是否来自应用内置目录（resources/browser） */
+  bundled?: boolean;
+  version?: string;
+}
+
+export interface AppInfo {
+  version: string;
+  node: string;
+  dataDir: string;
+  browser: BrowserInfo | null;
+  platforms: PlatformId[];
+}
+
+/* ---------------- RPC 协议 ---------------- */
+
+export interface RpcRequest {
+  id: number;
+  method: string;
+  params?: any;
+}
+
+export type RpcResponse =
+  | { id: number; ok: true; result: any }
+  | { id: number; ok: false; error: string; code?: string };
+
+export type RpcEvent = { type: 'event'; event: string; data: any };
+
+export type CoreMessage = RpcResponse | RpcEvent;
+
+export type ErrorCode =
+  | 'NEED_LOGIN'
+  | 'CAPTCHA'
+  | 'NO_BROWSER'
+  | 'BUSY'
+  | 'NOT_FOUND'
+  | 'NOT_IMPLEMENTED'
+  | 'PLATFORM'
+  | 'TIMEOUT'
+  | 'INTERNAL';
+
+/** 事件名常量，避免两边拼错 */
+export const EV = {
+  log: 'log',
+  browserState: 'browser.state',
+  catalogUpdated: 'catalog.updated',
+  authDone: 'auth.done',
+  taskProgress: 'task.progress',
+  taskLog: 'task.log',
+  taskState: 'task.state',
+  taskPlan: 'task.plan',
+  taskNode: 'task.node',
+  taskFrame: 'task.frame',
+  taskHuman: 'task.human',
+} as const;
+
+/** 需要人工介入（验证码 / 网络异常）：界面弹提示，浏览器已切到可见窗口 */
+export interface TaskHumanEvent {
+  platform: PlatformId;
+  reason: string;
+}
+
+/** 刷课台的"视频片"：定时截一张当前播放画面（base64 jpeg） */
+export interface TaskFrameEvent {
+  platform: PlatformId;
+  dataUrl: string;
+  at: number;
+}
+
+/** 单个知识点结束（成功/跳过/失败） */
+export interface TaskNodeEvent {
+  platform: PlatformId;
+  key: string;
+  title: string;
+  ok: boolean;
+  reason?: string;
+}
+
+/** 开始刷课时发一次：本次要处理的全部知识点（按执行顺序） */
+export interface TaskPlanEvent {
+  platform: PlatformId;
+  courseId: string;
+  courseName: string;
+  nodes: Array<{ key: string; title: string }>;
+}
+
+/** 任务控制器状态（M2 的简化模型：暂停 = 中断，继续 = 重开） */
+export type RunState = 'idle' | 'running' | 'paused' | 'stopping' | 'done' | 'failed';
+
+export interface TaskVideoProgress {
+  /** 当前是该知识点的第几个视频 */
+  index: number;
+  total: number;
+  currentTime: number;
+  duration: number;
+  rate: number;
+}
+
+export interface TaskProgressEvent {
+  platform: PlatformId;
+  courseId: string;
+  courseName: string;
+  /** 已处理的知识点数 */
+  done: number;
+  /** 本次计划处理的知识点数 */
+  total: number;
+  current: string;
+  /** 预计剩余秒数（按 attDuration ÷ 倍速 累加，含单节点固定开销） */
+  remainingSec: number;
+  /** 正在播的那个视频的实时进度 */
+  video?: TaskVideoProgress;
+}
+
+export interface TaskLogEvent {
+  level: 'info' | 'warn' | 'error';
+  msg: string;
+  at: number;
+}
+
+export interface LogLine {
+  at: string;
+  level: 'debug' | 'info' | 'warn' | 'error';
+  scope: string;
+  msg: string;
+}

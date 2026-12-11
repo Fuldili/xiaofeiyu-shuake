@@ -1,0 +1,740 @@
+import fs from 'node:fs';
+import type { PlatformId, RunState, TaskProgressEvent } from '@cp/shared';
+import { EV } from '@cp/shared';
+import { CoreError, asCoreError } from './errors';
+import { emit } from './events';
+import { info, warn } from './log';
+import { catalogFile } from './paths';
+import * as pool from './sessionPool';
+import * as authStore from './authStore';
+import { ADAPTERS } from './registry';
+import type { BrowserSession } from './browser/session';
+import {
+  runCourse as runChaoxing,
+  parseNodes, parseCourseProgress, fetchChapterHtml,
+  type ChaoxingCourse, type RawNode, type NodeResult,
+} from './adapters/chaoxing/runner';
+import {
+  runCourse as runYuketang,
+  fetchChapter as fetchYuketangChapter,
+  estimateSeconds as yuketangEstimate,
+  type YuketangCourse, type YuketangLeaf,
+} from './adapters/yuketang/runner';
+
+/* ============================ 常量 ============================ */
+
+/** cards 接口的版本参数。平台改版时这里会 404，代码里有不带 v 的兜底。 */
+const CARDS_VERSION = '2025-0424-1038-3';
+const SKIP_TITLE = /测验|测试|考试|作业|问卷|投票/;
+/** 每个知识点的页面加载/切换开销（实测 15~20 秒） */
+const NODE_OVERHEAD_SEC = 18;
+/** 文档/PPT 不走上报接口，滚动阅读的固定估计 */
+const DOC_TASK_SEC = 25;
+/** 扫描结果缓存时间 */
+const SCAN_TTL_MS = 5 * 60 * 1000;
+/** 一次最多估几门课 */
+const ESTIMATE_MAX_COURSES = 3;
+
+/* ============================ 类型 ============================ */
+
+export interface TaskPrefs {
+  faceCapture?: 'skip' | 'pause';
+  rateMode?: 'auto' | number;
+  nodeGapSec?: number;
+}
+
+export interface StartOptions {
+  platform: PlatformId;
+  courseIds: string[];
+  maxPerCourse?: number;
+  prefs?: TaskPrefs;
+  /** 只刷这些知识点（人工指定章节用） */
+  onlyKeys?: string[];
+}
+
+interface AttachmentInfo {
+  type: string;
+  dur: number;
+  played: number;
+  rt?: string;
+  face: number;
+}
+
+interface PlanItem {
+  /** chaoxing=knowledgeId，yuketang=leafId */
+  key: string;
+  title: string;
+  remainingSec: number;
+}
+
+interface CourseScan {
+  platform: PlatformId;
+  courseId: string;
+  courseName: string;
+  plan: PlanItem[];
+  remainingSec: number;
+  done: number;
+  total: number;
+  at: number;
+  cx?: ChaoxingCourse;
+  yk?: YuketangCourse;
+}
+
+/* ============================ 状态 ============================ */
+
+/** 每个平台一个任务槽：学习通刷课的同时，雨课堂也能刷 */
+interface Slot {
+  controller: AbortController | null;
+  paused: boolean;
+  state: RunState;
+  lastError?: string;
+  progress: TaskProgressEvent | null;
+  lastOptions: StartOptions | null;
+  loopPromise: Promise<void> | null;
+  allDone?: boolean;
+  remaining?: number;
+  humanNotified?: boolean;
+}
+
+const slots = new Map<PlatformId, Slot>();
+
+function slotOf(platform: PlatformId): Slot {
+  let s = slots.get(platform);
+  if (!s) {
+    s = { controller: null, paused: false, state: 'idle', progress: null, lastOptions: null, loopPromise: null };
+    slots.set(platform, s);
+  }
+  return s;
+}
+
+/** 兼容旧代码的默认槽（只在没传 platform 时用） */
+const legacy = slotOf('chaoxing');
+
+const scans = new Map<string, CourseScan>();
+
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+
+export function getTaskState(platform?: PlatformId): { state: RunState; progress: TaskProgressEvent | null; error?: string } {
+  const s = platform ? slotOf(platform) : legacy;
+  return { state: s.state, progress: s.progress, error: s.lastError };
+}
+
+/** 哪个平台有任务在占浏览器；传 platform 就只看那一个 */
+export function isTaskBusy(platform?: PlatformId): boolean {
+  if (platform) {
+    const s = slots.get(platform);
+    return !!s && (s.state === 'running' || s.state === 'paused' || s.state === 'stopping');
+  }
+  for (const s of slots.values()) {
+    if (s.state === 'running' || s.state === 'paused' || s.state === 'stopping') return true;
+  }
+  return false;
+}
+
+/* ============================ 课程定位 ============================ */
+
+function loadCatalog(platform: PlatformId): any {
+  const account = authStore.activeAccount(platform);
+  const files = [catalogFile(platform, account)];
+  if (account === 'default') files.push(catalogFile(platform, 'default'));
+  for (const f of files) {
+    try { return JSON.parse(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '')); } catch { /* 下一个 */ }
+  }
+  return null;
+}
+
+function resolveCourse(platform: PlatformId, courseId: string): CourseScan {
+  const cat = loadCatalog(platform);
+  const list: any[] = (cat && cat.courses) || [];
+  const hit = list.find((c: any) =>
+    (c.ref && (String(c.ref.courseid) === String(courseId) || String(c.ref.classroomId) === String(courseId))) ||
+    c.id === courseId);
+
+  if (!hit || !hit.ref) {
+    throw new CoreError('NOT_FOUND', '课表里找不到课程 ' + courseId, '先在对应平台页刷新一次课表');
+  }
+
+  if (platform === 'chaoxing') {
+    const cx: ChaoxingCourse = {
+      courseid: hit.ref.courseid, clazzid: hit.ref.clazzid, cpi: hit.ref.cpi, name: hit.name,
+    };
+    return {
+      platform, courseId: cx.courseid, courseName: cx.name || '', plan: [], remainingSec: 0,
+      done: 0, total: 0, at: 0, cx,
+    };
+  }
+
+  const yk: YuketangCourse = { classroomId: String(hit.ref.classroomId), name: hit.name };
+  return {
+    platform, courseId: yk.classroomId, courseName: yk.name || '', plan: [], remainingSec: 0,
+    done: 0, total: 0, at: 0, yk,
+  };
+}
+
+/* ============================ 学习通：预扫描 ============================ */
+
+function cardsUrl(course: ChaoxingCourse, knowledgeId: string, version: string): string {
+  let u = 'https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?clazzid=' + course.clazzid +
+    '&courseid=' + course.courseid + '&knowledgeid=' + knowledgeId + '&num=0&ut=s&cpi=' + (course.cpi || '');
+  if (version) u += '&v=' + version;
+  return u + '&mooc2=1&isMicroCourse=false&editorPreview=0';
+}
+
+function parseMarg(text: string): AttachmentInfo[] {
+  const m = /mArg\s*=\s*(\{[\s\S]*?\});/.exec(text);
+  if (!m) return [];
+  try {
+    const j = JSON.parse(m[1]);
+    const list = Array.isArray(j.attachments) ? j.attachments : [];
+    return list.map((a: any) => ({
+      type: String(a.type || ''),
+      dur: Number(a.attDuration) || 0,
+      played: Math.round((Number(a.playTime) || 0) / 1000),
+      rt: a.property ? a.property.rt : undefined,
+      face: Array.isArray(a.randomFaceCaptureTimeList) ? a.randomFaceCaptureTimeList.length : 0,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/** 直接打 cards 接口拿任务点信息，比进页面快 100 倍（实测 50~200ms 一个） */
+async function fetchAttachments(session: BrowserSession, course: ChaoxingCourse, knowledgeId: string): Promise<AttachmentInfo[]> {
+  const headers = { referer: 'https://mooc1.chaoxing.com/mycourse/studentstudy' };
+  for (const version of [CARDS_VERSION, '']) {
+    const res = await session.ctx.request
+      .get(cardsUrl(course, knowledgeId, version), { headers, timeout: 20000 })
+      .catch(() => null);
+    if (!res || res.status() !== 200) continue;
+    const atts = parseMarg(await res.text());
+    if (atts.length) return atts;
+  }
+  return [];
+}
+
+async function scanChaoxing(session: BrowserSession, base: CourseScan): Promise<CourseScan> {
+  const course = base.cx as ChaoxingCourse;
+  const page = await session.newPage();
+  try {
+    const html = await fetchChapterHtml(page, course, course.cpi as string, (level, msg) => {
+      if (level !== 'debug') info('scan', msg);
+    });
+    const nodes = parseNodes(html);
+    const prog = parseCourseProgress(html);
+    const todo = nodes.filter((n: RawNode) => n.todo && !SKIP_TITLE.test(n.title));
+
+    const plan: PlanItem[] = [];
+    for (const n of todo) {
+      const atts = await fetchAttachments(session, course, n.knowledgeId);
+      let sec = 0;
+      for (const a of atts) {
+        if (a.type === 'video') {
+          // rt 存在 = 该课程锁 2x，否则 4x（与 runner 的判定保持一致）
+          const rate = a.rt ? 2 : 4;
+          sec += Math.max(0, a.dur - a.played) / rate;
+        } else {
+          sec += DOC_TASK_SEC;
+        }
+      }
+      plan.push({ key: n.knowledgeId, title: n.title, remainingSec: Math.round(sec) + NODE_OVERHEAD_SEC });
+    }
+
+    const scan: CourseScan = {
+      ...base,
+      plan,
+      remainingSec: plan.reduce((s, p) => s + p.remainingSec, 0),
+      done: prog ? prog.done : 0,
+      total: prog ? prog.total : nodes.length,
+      at: Date.now(),
+    };
+    scans.set(scan.courseId, scan);
+    info('scan', base.courseName + ' 待完成 ' + plan.length + ' 个，预计 ' + Math.round(scan.remainingSec / 60) + ' 分钟');
+    return scan;
+  } finally {
+    await page.close().catch(() => { });
+  }
+}
+
+async function scanYuketang(session: BrowserSession, base: CourseScan): Promise<CourseScan> {
+  const course = base.yk as YuketangCourse;
+  const chapter = await fetchYuketangChapter(session, course);
+  const plan: PlanItem[] = chapter.pending.map((l: YuketangLeaf) => ({
+    key: l.id,
+    title: l.name,
+    remainingSec: yuketangEstimate(1),
+  }));
+  const scan: CourseScan = {
+    ...base,
+    courseName: chapter.courseName || base.courseName,
+    plan,
+    remainingSec: yuketangEstimate(plan.length),
+    done: chapter.doneCount,
+    total: chapter.leaves.length,
+    at: Date.now(),
+  };
+  scans.set(scan.courseId, scan);
+  info('scan', base.courseName + ' 视频 ' + chapter.leaves.length + ' 个，待完成 ' + plan.length + ' 个');
+  return scan;
+}
+
+async function getScan(session: BrowserSession, base: CourseScan, force = false): Promise<CourseScan> {
+  const hit = scans.get(base.courseId);
+  if (!force && hit && Date.now() - hit.at < SCAN_TTL_MS) return hit;
+  return base.platform === 'chaoxing' ? scanChaoxing(session, base) : scanYuketang(session, base);
+}
+
+/* ============================ 预估 ============================ */
+
+export interface EstimateCourse {
+  courseId: string;
+  name: string;
+  done: number;
+  total: number;
+  todo: number;
+  remainingSec: number;
+}
+
+/** 估算串行化：并发调进来只会排队，不会同时开一堆扫描 */
+let estimateChain: Promise<any> = Promise.resolve();
+
+export function estimateTask(opts: { platform: PlatformId; courseIds: string[] }): Promise<{ totalSec: number; courses: EstimateCourse[]; skipped?: boolean }> {
+  const run = () => doEstimate(opts);
+  const p = estimateChain.then(run, run);
+  estimateChain = p.then(() => undefined, () => undefined);
+  return p;
+}
+
+async function doEstimate(opts: { platform: PlatformId; courseIds: string[] }): Promise<{ totalSec: number; courses: EstimateCourse[]; skipped?: boolean }> {
+  if (!opts.courseIds || !opts.courseIds.length) return { totalSec: 0, courses: [] };
+  if (opts.courseIds.length > ESTIMATE_MAX_COURSES) {
+    return { totalSec: 0, courses: [], skipped: true };
+  }
+  const estSlot = slotOf(opts.platform);
+  if (estSlot.state === 'running' || estSlot.state === 'stopping') {
+    // 同平台在刷课时别再开一个浏览器抢 profile；别的平台可以并行算
+    return { totalSec: estSlot.progress ? estSlot.progress.remainingSec : 0, courses: [] };
+  }
+
+  const session = await pool.acquire(opts.platform, { headless: true, account: authStore.activeAccount(opts.platform) });
+  try {
+    const courses: EstimateCourse[] = [];
+    for (const id of opts.courseIds) {
+      const base = resolveCourse(opts.platform, id);
+      const scan = await getScan(session, base);
+      courses.push({
+        courseId: scan.courseId, name: scan.courseName,
+        done: scan.done, total: scan.total, todo: scan.plan.length, remainingSec: scan.remainingSec,
+      });
+    }
+    return { totalSec: courses.reduce((s, x) => s + x.remainingSec, 0), courses };
+  } catch (e) {
+    const err = asCoreError(e);
+    const auth = await ADAPTERS[opts.platform].auth(session, { navigate: true }).catch(() => ({ loggedIn: false } as any));
+    if (!auth.loggedIn) {
+      // 不动账号表：判定失败可能只是这一次没读到，删了账号用户还得重新扫码
+      throw new CoreError('NEED_LOGIN', '未登录，请先点「登录」');
+    }
+    throw err;
+  } finally {
+    await pool.release(opts.platform, authStore.activeAccount(opts.platform)).catch(() => { });
+  }
+}
+
+/* ============================ 任务 ============================ */
+
+/** 视频片：每 4 秒最多截一张，避免把 RPC 通道塞满 */
+const lastFrameAt = new Map<PlatformId, number>();
+async function maybeFrame(platform: PlatformId, session: BrowserSession): Promise<void> {
+  const now = Date.now();
+  if (now - (lastFrameAt.get(platform) || 0) < 2000) return;
+  lastFrameAt.set(platform, now);
+  const b64 = await session.captureJpeg().catch(() => null);
+  if (!b64) return;
+  emit(EV.taskFrame, { platform, dataUrl: 'data:image/jpeg;base64,' + b64, at: now });
+}
+
+async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptions, ctrl: AbortController): Promise<void> {
+  const st = slotOf(opts.platform);
+  const list: CourseScan[] = [];
+  for (const id of opts.courseIds) {
+    if (ctrl.signal.aborted) return;
+    const base = resolveCourse(opts.platform, id);
+    list.push(await getScan(sessionRef.current, base));
+  }
+
+  const total = list.reduce((s, x) => s + x.plan.length, 0);
+  let done = 0;
+  let remaining = list.reduce((s, x) => s + x.remainingSec, 0);
+
+  st.progress = {
+    platform: opts.platform,
+    courseId: list[0] ? list[0].courseId : '',
+    courseName: list[0] ? list[0].courseName : '',
+    done: 0,
+    total,
+    current: '准备中',
+    remainingSec: Math.round(remaining),
+  };
+  emit(EV.taskProgress, st.progress);
+
+  emit(EV.taskLog, {
+    platform: opts.platform, level: 'info', at: Date.now(),
+    msg: '开始：' + list.length + ' 门课，' + total + ' 个待完成知识点，预计 ' + Math.round(remaining / 60) + ' 分钟',
+  });
+
+  // 一次性把计划列表发给界面：刷课台左边那一列就是它
+  emit(EV.taskPlan, {
+    platform: opts.platform,
+    courseId: list[0] ? list[0].courseId : '',
+    courseName: list[0] ? list[0].courseName : '',
+    nodes: list.flatMap(s => s.plan.map(p => ({ key: p.key, title: p.title }))),
+  });
+
+  let consecutiveFail = 0;
+
+  const finishNode = (scan: CourseScan, key: string, title: string, ok: boolean, reason?: string) => {
+    if (ok) consecutiveFail = 0;
+    else if (reason !== 'aborted') consecutiveFail++;
+
+    const p = scan.plan.find(x => x.key === key);
+    if (p) remaining = Math.max(0, remaining - p.remainingSec);
+    done++;
+    st.progress = {
+      platform: opts.platform,
+      courseId: scan.courseId,
+      courseName: scan.courseName,
+      done,
+      total,
+      current: title,
+      remainingSec: Math.round(remaining),
+    };
+    emit(EV.taskProgress, st.progress);
+    emit(EV.taskNode, { platform: opts.platform, key, title, ok, reason: reason || '' });
+    if (ok) scan.plan = scan.plan.filter(x => x.key !== key);
+
+    if (consecutiveFail >= 3 && !ctrl.signal.aborted) {
+      st.lastError = '连续 ' + consecutiveFail + ' 个知识点失败，已暂停任务。请检查网络或登录态后重新开始。';
+      emit(EV.taskLog, { platform: opts.platform, level: 'error', msg: st.lastError, at: Date.now() });
+      ctrl.signal.throwIfAborted?.();
+      ctrl.abort();
+    }
+  };
+
+  let totalScrubbed = 0;
+  let finalRemaining = 0;
+
+  for (const scan of list) {
+    if (ctrl.signal.aborted) break;
+
+    for (let attempt = 0; ; attempt++) {
+      if (ctrl.signal.aborted) break;
+      try {
+        if (scan.platform === 'chaoxing') {
+          const res = await runChaoxing(sessionRef.current, scan.cx as ChaoxingCourse, {
+            max: opts.maxPerCourse,
+            signal: ctrl.signal,
+            onLog: (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
+            onNodeStart: (node) => {
+              if (!st.progress) return;
+              st.progress = { ...st.progress, current: node.title || node.knowledgeId, video: undefined };
+              emit(EV.taskProgress, st.progress);
+              void maybeFrame(opts.platform, sessionRef.current);
+            },
+            onVideoTick: (v) => {
+              if (!st.progress) return;
+              st.progress = { ...st.progress, video: v };
+              emit(EV.taskProgress, st.progress);
+              void maybeFrame(opts.platform, sessionRef.current);
+            },
+            rateMode: opts.prefs?.rateMode,
+            onlyKeys: opts.onlyKeys,
+            nodeGapMs: opts.prefs?.nodeGapSec ? [opts.prefs.nodeGapSec * 1000, opts.prefs.nodeGapSec * 1000 + 1000] : undefined,
+            onNodeFinished: (node: RawNode, result: NodeResult) => {
+              finishNode(scan, node.knowledgeId, node.title || node.knowledgeId, result.ok, result.reason);
+              if (result.reason === 'face-capture' && opts.prefs?.faceCapture === 'pause' && !ctrl.signal.aborted) {
+                st.lastError = '遇到人脸抓拍任务点，已暂停。处理完再点继续。';
+                st.paused = true;
+                ctrl.abort();
+                emit(EV.taskLog, { platform: opts.platform, level: 'error', msg: st.lastError, at: Date.now() });
+              }
+            },
+          });
+
+        } else {
+          await runYuketang(sessionRef.current, scan.yk as YuketangCourse, {
+            max: opts.maxPerCourse,
+            signal: ctrl.signal,
+            onLog: (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
+            onNodeStart: (n) => {
+              if (!st.progress) return;
+              st.progress = { ...st.progress, current: n.title || n.leafId, video: undefined };
+              emit(EV.taskProgress, st.progress);
+            },
+            onVideoTick: (v) => {
+              if (!st.progress) return;
+              st.progress = { ...st.progress, video: v };
+              emit(EV.taskProgress, st.progress);
+              void maybeFrame(opts.platform, sessionRef.current);
+            },
+            nodeGapMs: opts.prefs?.nodeGapSec ? [opts.prefs.nodeGapSec * 1000, opts.prefs.nodeGapSec * 1000 + 1000] : undefined,
+            onNodeFinished: (leaf, ok, reason) => {
+              finishNode(scan, leaf.id, leaf.name || leaf.id, ok, reason);
+            },
+          });
+        }
+        break;
+      } catch (e) {
+        if (ctrl.signal.aborted) break;
+        const msg = asCoreError(e).message;
+
+        // 验证码 / 人机校验 / 网络异常：先把浏览器切成可见窗口让人处理，再继续重试
+        if (/验证码|captcha|antispider|人机|滑块/i.test(msg) && !st.humanNotified) {
+          st.humanNotified = true;
+          emit(EV.taskHuman, { platform: opts.platform, reason: msg });
+          emit(EV.taskLog, {
+            platform: opts.platform, level: 'warn', at: Date.now(),
+            msg: '检测到需要人工处理（' + msg.slice(0, 40) + '），已打开浏览器窗口，处理完会自动继续',
+          });
+          try {
+            const acc = authStore.activeAccount(opts.platform);
+            await pool.release(opts.platform, acc).catch(() => { });
+            sessionRef.current = await pool.acquire(opts.platform, { visible: true, headless: false, account: acc });
+          } catch { /* 打不开就继续重试 */ }
+        }
+
+        if (attempt >= 3) throw e;
+        emit(EV.taskLog, {
+          platform: opts.platform, level: 'warn', at: Date.now(),
+          msg: '课程任务中断（' + msg + '），正在重建浏览器后重试 ' + (attempt + 1) + '/3',
+        });
+        await sleep(2000);
+        await pool.release(opts.platform, authStore.activeAccount(opts.platform)).catch(() => { });
+        sessionRef.current = await pool.acquire(opts.platform, { headless: true, account: authStore.activeAccount(opts.platform) });
+      }
+    }
+  }
+
+  // ===== 收尾自检：把"还有没刷到的视频任务点"找出来补刷 =====
+  if (!ctrl.signal.aborted && opts.platform === 'chaoxing') {
+    emit(EV.taskLog, { platform: opts.platform, level: 'info', at: Date.now(), msg: '全部课程跑完，开始自检任务点…' });
+    try {
+      const { listPendingVideoNodes } = await import('./adapters/chaoxing/runner');
+      for (const sc of list) {
+        if (ctrl.signal.aborted) break;
+        const cpi = String((sc.cx as any)?.cpi || '');
+        const pending = await listPendingVideoNodes(sessionRef.current, sc.cx as ChaoxingCourse, cpi, (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }));
+        if (!pending.length) {
+          emit(EV.taskLog, { platform: opts.platform, level: 'info', at: Date.now(), msg: '自检：' + sc.courseName + ' 视频任务点都已完成' });
+          continue;
+        }
+        emit(EV.taskLog, {
+          platform: opts.platform, level: 'warn', at: Date.now(),
+          msg: '自检：' + sc.courseName + ' 还有 ' + pending.length + ' 个知识点的视频没刷到，补刷一遍',
+        });
+        totalScrubbed += pending.length;
+        await runChaoxing(sessionRef.current, sc.cx as ChaoxingCourse, {
+          signal: ctrl.signal,
+          onlyKeys: pending,
+          onLog: (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
+          rateMode: 2,
+        }).catch(() => { });
+        const again = await listPendingVideoNodes(sessionRef.current, sc.cx as ChaoxingCourse, cpi, () => { }).catch(() => [] as string[]);
+        finalRemaining += again.length;
+        emit(EV.taskLog, {
+          platform: opts.platform, level: again.length ? 'warn' : 'info', at: Date.now(),
+          msg: '自检：补刷后仍未完成 ' + again.length + ' 个视频知识点' + (again.length ? '（可能被限制或要人工处理）' : '，全部搞定'),
+        });
+      }
+    } catch (e) {
+      emit(EV.taskLog, { platform: opts.platform, level: 'warn', at: Date.now(), msg: '自检失败：' + asCoreError(e).message });
+    }
+    emit(EV.taskLog, {
+      platform: opts.platform, level: 'info', at: Date.now(),
+      msg: finalRemaining === 0 ? '刷课完成，所有视频任务点都已确认' : '刷课结束，仍有 ' + finalRemaining + ' 个视频知识点未完成',
+    });
+    st.allDone = finalRemaining === 0;
+    st.remaining = finalRemaining;
+  }
+
+  // 雨课堂：同样做一遍收尾自检（按 leaf 进度补刷）
+  if (!ctrl.signal.aborted && opts.platform === 'yuketang') {
+    emit(EV.taskLog, { platform: opts.platform, level: 'info', at: Date.now(), msg: '全部课程跑完，开始自检视频进度…' });
+    try {
+      const { fetchChapter, runCourse } = await import('./adapters/yuketang/runner');
+      for (const sc of list) {
+        if (ctrl.signal.aborted) break;
+        const ch = await fetchChapter(sessionRef.current, { classroomId: String((sc.yk as any)?.classroomId || sc.courseId), name: sc.courseName });
+        const todo = ch.leaves.filter(l => l.progress < 0.9);
+        if (!todo.length) {
+          emit(EV.taskLog, { platform: opts.platform, level: 'info', at: Date.now(), msg: '自检：' + sc.courseName + ' 视频都已完成' });
+          continue;
+        }
+        emit(EV.taskLog, {
+          platform: opts.platform, level: 'warn', at: Date.now(),
+          msg: '自检：' + sc.courseName + ' 还有 ' + todo.length + ' 个视频没完成，补刷一遍',
+        });
+        await runCourse(sessionRef.current, { classroomId: String((sc.yk as any)?.classroomId || sc.courseId), name: sc.courseName }, {
+          signal: ctrl.signal,
+          onLog: (level: any, msg: any) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
+        }).catch(() => { });
+        const after = await fetchChapter(sessionRef.current, { classroomId: String((sc.yk as any)?.classroomId || sc.courseId), name: sc.courseName }).catch(() => null);
+        const left = after ? after.leaves.filter(l => l.progress < 0.9).length : 0;
+        finalRemaining += left;
+        emit(EV.taskLog, {
+          platform: opts.platform, level: left ? 'warn' : 'info', at: Date.now(),
+          msg: '自检：补刷后还剩 ' + left + ' 个视频未完成',
+        });
+      }
+    } catch (e) {
+      emit(EV.taskLog, { platform: opts.platform, level: 'warn', at: Date.now(), msg: '自检失败：' + asCoreError(e).message });
+    }
+    st.allDone = finalRemaining === 0;
+    st.remaining = finalRemaining;
+  }
+}
+
+export async function startTask(opts: StartOptions): Promise<void> {
+  const st = slotOf(opts.platform);
+  // 只挡同平台：学习通在刷的时候，雨课堂可以另开一个任务
+  if (st.state === 'running' || st.state === 'stopping') {
+    throw new CoreError('BUSY', opts.platform + ' 已有任务在跑', '先停止它再开始');
+  }
+  if (!opts.courseIds || !opts.courseIds.length) {
+    throw new CoreError('PLATFORM', '还没选课程');
+  }
+  if (opts.platform !== 'chaoxing' && opts.platform !== 'yuketang') {
+    throw new CoreError('PLATFORM', '未知平台');
+  }
+
+  st.lastOptions = { ...opts, courseIds: [...opts.courseIds] };
+  st.paused = false;
+  st.lastError = undefined;
+  st.progress = null;
+
+  // 预估也在用同一个 profile/浏览器；不等它结束就开跑，会被它的 finally 关掉
+  await estimateChain.catch(() => { });
+
+  const session = await pool.acquire(opts.platform, { headless: true, account: authStore.activeAccount(opts.platform) });
+  const auth = await ADAPTERS[opts.platform].auth(session, { navigate: true }).catch(() => ({ loggedIn: false } as any));
+  if (!auth.loggedIn) {
+    await pool.release(opts.platform, authStore.activeAccount(opts.platform)).catch(() => { });
+    throw new CoreError('NEED_LOGIN', '未登录，请先点「登录」', '在弹出的窗口里登录一次，登录态会保存在本机');
+  }
+  authStore.markLoggedIn(opts.platform, auth.account);
+
+  st.controller = new AbortController();
+  const ctrl = st.controller;
+  st.state = 'running';
+  emit(EV.taskState, { state: st.state, platform: opts.platform });
+
+
+  const sessionRef = { current: session };
+  const snapshot = st.lastOptions;
+  const platform = opts.platform;
+
+  // 第 2 层兜底：每 30 秒确认浏览器还活着。连续两次判定断开才重建，
+  // 免得阶段切换（会话被释放）时误报"浏览器已断开"。
+  let deadHits = 0;
+  const watchdog = setInterval(() => {
+    if (ctrl.signal.aborted) return;
+    const living = pool.get(platform, authStore.activeAccount(platform));
+    if (!living || living.isClosed) { deadHits = 0; return; }
+    const browser = living.ctx.browser();
+    if (browser && browser.isConnected()) { deadHits = 0; return; }
+    deadHits++;
+    if (deadHits < 2) {
+      emit(EV.taskLog, { platform: opts.platform, level: 'warn', msg: '浏览器连接有点异常，再确认一次…', at: Date.now() });
+      return;
+    }
+    deadHits = 0;
+    emit(EV.taskLog, { platform: opts.platform, level: 'warn', msg: '浏览器确实断开了，正在重建…', at: Date.now() });
+    void (async () => {
+      try {
+        await pool.release(platform, authStore.activeAccount(platform)).catch(() => { });
+        sessionRef.current = await pool.acquire(platform, { headless: true, account: authStore.activeAccount(platform) });
+      } catch (e) {
+        emit(EV.taskLog, { platform: opts.platform, level: 'error', msg: '重建浏览器失败: ' + asCoreError(e).message, at: Date.now() });
+      }
+    })();
+  }, 30000);
+
+  st.loopPromise = (async () => {
+    try {
+      await runLoop(sessionRef, snapshot, ctrl);
+      if (ctrl.signal.aborted) st.state = st.paused ? 'paused' : (st.lastError ? 'failed' : 'idle');
+      else st.state = 'done';
+    } catch (e) {
+      const err = asCoreError(e);
+      if (err.code === 'NEED_LOGIN') warn('task', '运行中判定未登录（账号记录保留）');
+      if (ctrl.signal.aborted) {
+        st.state = st.paused ? 'paused' : (st.lastError ? 'failed' : 'idle');
+      } else {
+        st.state = 'failed';
+        st.lastError = err.message;
+      }
+      emit(EV.taskLog, { platform: opts.platform, level: 'error', msg: err.message, at: Date.now() });
+      warn('task', '任务异常: ' + err.message);
+    } finally {
+      clearInterval(watchdog);
+      await pool.release(platform, authStore.activeAccount(platform)).catch(() => { });
+      st.loopPromise = null;
+      // 结束事件带上自检结论，界面据此弹"刷完了"
+      emit(EV.taskState, {
+        state: st.state,
+        error: st.lastError,
+        platform: opts.platform,
+        allDone: st.state === 'done' ? (st.remaining ?? 0) === 0 : undefined,
+        remaining: st.remaining,
+      });
+      info('task', platform + ' 结束 state=' + st.state + (st.lastError ? ' error=' + st.lastError : ''));
+    }
+  })();
+}
+
+export async function pauseTask(platform: PlatformId): Promise<void> {
+  const st = slotOf(platform);
+  if (!st.controller || st.state !== 'running') {
+    throw new CoreError('PLATFORM', '当前没有在跑的任务');
+  }
+  st.paused = true;
+  st.state = 'paused';
+  st.controller.abort();
+  emit(EV.taskLog, { platform, level: 'warn', msg: '已暂停，继续时会重新扫描进度', at: Date.now() });
+  emit(EV.taskState, { state: st.state, platform });
+  info('task', platform + ' 已暂停');
+}
+
+export async function resumeTask(platform: PlatformId): Promise<void> {
+  const st = slotOf(platform);
+  if (st.state !== 'paused' || !st.lastOptions) {
+    throw new CoreError('PLATFORM', '当前没有暂停中的任务');
+  }
+  const opts = st.lastOptions;
+  if (st.loopPromise) await st.loopPromise.catch(() => { });
+  await startTask(opts);
+}
+
+export async function stopTask(platform: PlatformId): Promise<void> {
+  const st = slotOf(platform);
+  if (!st.controller || (st.state !== 'running' && st.state !== 'paused')) {
+    st.state = 'idle';
+    emit(EV.taskState, { state: st.state, platform });
+    return;
+  }
+  st.state = 'stopping';
+  emit(EV.taskState, { state: st.state, platform });
+  st.paused = false;
+  st.controller.abort();
+
+  // goto 最长 90s，超时前主动关浏览器，保证「停止」是秒停
+  const killer = setTimeout(() => { void pool.release(platform, authStore.activeAccount(platform)).catch(() => { }); }, 2500);
+  try {
+    if (st.loopPromise) await st.loopPromise.catch(() => { });
+  } finally {
+    clearTimeout(killer);
+  }
+  await sleep(200);
+  st.state = 'idle';
+  emit(EV.taskState, { state: st.state, platform });
+  info('task', platform + ' 已停止');
+}

@@ -1,0 +1,36 @@
+{
+  "name": "xiaofeiyu",
+  "private": true,
+  "version": "1.0.0",
+  "description": "小肥鱼刷课 — 本地运行的学习通 / 雨课堂进度工具，内置浏览器免安装",
+  "license": "MIT",
+  "author": "XiaoFeiYu",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/your-name/xiaofeiyu.git"
+  },
+  "keywords": ["chaoxing", "yuketang", "electron", "automation"],
+  "bugs": {
+    "url": "https://github.com/your-name/xiaofeiyu/issues"
+  },
+  "homepage": "https://github.com/your-name/xiaofeiyu#readme",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "pnpm run build:core && pnpm -F @cp/desktop build",
+    "build:core": "pnpm -F @cp/shared build && pnpm -F @cp/core build",
+    "dev": "pnpm run build:core && pnpm -F @cp/desktop dev",
+    "typecheck": "pnpm -r run typecheck",
+    "cli": "node packages/core/dist/cli.js",
+    "scrub": "node scripts/scrub.mjs",
+    "stage:app": "node scripts/build-app.mjs",
+    "icon": "node scripts/make-icon.mjs",
+    "dist": "pnpm run build && pnpm run stage:app && electron-builder --config electron-builder.yml --win portable"
+  },
+  "devDependencies": {
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.2"
+  }
+}

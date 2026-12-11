@@ -1,0 +1,30 @@
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Build
+        run: pnpm build
+      - name: Package
+        run: pnpm exec electron-builder --config electron-builder.yml --win portable
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: XiaoFeiYu-windows
+          path: release/out/*.exe

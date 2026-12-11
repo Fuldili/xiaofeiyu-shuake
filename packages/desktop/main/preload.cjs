@@ -1,0 +1,32 @@
+'use strict';
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('cp', {
+  call: (method, params) => ipcRenderer.invoke('cp:call', method, params),
+  onEvent: (cb) => {
+    const handler = (_e, msg) => cb(msg);
+    ipcRenderer.on('cp:event', handler);
+    return () => ipcRenderer.removeListener('cp:event', handler);
+  },
+  notify: (title, body) => ipcRenderer.invoke('cp:notify', { title, body }),
+  openExternal: (url) => ipcRenderer.invoke('cp:openExternal', url),
+  openPath: (p) => ipcRenderer.invoke('cp:openPath', p),
+  exportLogs: () => ipcRenderer.invoke('cp:exportLogs'),
+  copyText: (text) => ipcRenderer.invoke('cp:copyText', text),
+  onCloseAsk: (cb) => {
+    const h = () => cb();
+    ipcRenderer.on('cp:closeAsk', h);
+    return () => ipcRenderer.removeListener('cp:closeAsk', h);
+  },
+  closeAnswer: (choice) => ipcRenderer.invoke('cp:closeAnswer', choice),
+  titlebar: (opts) => ipcRenderer.invoke('cp:titlebar', opts),
+  importCookies: (payload) => ipcRenderer.invoke('cp:importCookies', payload),
+  getTheme: () => ipcRenderer.invoke('cp:theme.get'),
+  setTheme: (patch) => ipcRenderer.invoke('cp:theme.set', patch),
+  resetTheme: () => ipcRenderer.invoke('cp:theme.reset'),
+  openThemeFile: () => ipcRenderer.invoke('cp:theme.openFile'),
+  openThemeCss: () => ipcRenderer.invoke('cp:theme.openCss'),
+  openThemeDir: () => ipcRenderer.invoke('cp:theme.openDir'),
+  getSettings: () => ipcRenderer.invoke('cp:settings.get'),
+  setSettings: (patch) => ipcRenderer.invoke('cp:settings.set', patch),
+});
