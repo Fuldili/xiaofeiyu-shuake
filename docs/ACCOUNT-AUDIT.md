@@ -1,0 +1,71 @@
+﻿# 账号 / 课表 / 会话 子系统审计
+
+> 2026-12-06。这个文件记录每条链路的**约定**和**已知风险**，
+> 以后改这块先读它，别再靠打补丁。
+
+## 一、数据存放
+
+| 东西 | 位置 | 说明 |
+|---|---|---|
+| 账号表 | `runtime/auth.json` | `{ platform: { active, accounts:[{id,label,at}] } }` |
+| 浏览器 profile | `profiles/<platform>/<account>/` | 每个账号独立，换账号=换目录 |
+| 课表缓存 | `catalog/<platform>-<account>.json` | 老版本是 `<platform>.json`，读的时候回退 |
+| 主题 | `theme.json` | — |
+
+**不变量**：
+1. 一份 profile 同时只能被一个 Chrome 实例占用 → 登录用可见窗口期间，不能同时跑无窗口任务。
+2. 课表缓存的 `platform` 字段必须等于文件名里的 platform（service 里有断言，不匹配直接报错）。
+3. 账号记录**只在用户主动退出时删除**；任何"判定失败"都不许删（上一版就是因为这个把账号弄丢的）。
+
+## 二、每条链路的当前实现
+
+### 登录 `session.login {platform, account?}`
+1. 账号 id = 指定值 → 否则当前 active → 否则 `default`
+2. 开**可见**窗口（headless 是启动参数，不能中途切）
+3. 轮询 `auth({navigate:false})`：只看 URL 是否还在登录页
+4. 检到登录 → 等 2.5s 让 cookie 落盘 → **关窗**
+5. 用 headless 重新打开同一 profile，跑 `auth({navigate:true})` **复核**（最多 3 次）
+6. 复核通过才写 auth.json 并广播 `auth.done`
+
+风险：第 5 步如果页面被风控（`antispiderShowVerify.ac`）挡住，会判未登录 → 抛 NEED_LOGIN。现在会识别成 CAPTCHA 并自动开窗。
+
+### 刷新课表 `catalog.list {platform}`
+1. 用当前账号开 headless 会话
+2. `adapter.listCourses` → 解析课程列表
+3. **合并缓存**：新名字是班级名、旧名字是课程名时保留旧名字（雨课堂列表只有班级名）
+4. 写缓存 + 广播
+
+风险：学习通列表页可能是反爬页；已单独识别。
+
+### 同步进度 `catalog.syncProgress {platform, limit}`
+- 学习通：进课程页读"已完成任务点 x/y"，**一门约 6~9 秒**
+- 雨课堂：调章节接口，**一门约 2 秒**，顺手补课程名
+- 有 `__sync` 标记的事件只更新数字/名字，不动勾选
+
+### 切换账号 `session.switchAccount {platform, accountId}`
+1. 改 auth.json 的 active
+2. 关掉**其它账号**的会话（避免两个 profile 抢）
+3. 广播 `auth.done`，界面重新拉 states + 刷新课表
+
+### 退出 `session.logout {platform, account?}`
+1. 关会话
+2. 删该账号 profile 里的 `Network/Cookies`
+3. 从 auth.json 移除该账号（**只删这一个**）
+4. 删该账号的课表缓存
+
+## 三、已知风险 / 未验证
+
+| 项 | 状态 |
+|---|---|
+| 多账号「添加账号」 | 逻辑通了，**没用真实第二账号跑过**（要扫码） |
+| 学习通风控 | 现在会被识别成 CAPTCHA 并自动开窗；用户需手动过验证码 |
+| TUN 代理 | `--no-proxy-server` 管不到，只能用户关 TUN |
+| 雨课堂首次刷新 | 课程名要等后台同步（约 2 秒/门）才补齐；已加缓存合并，刷新后不会打回班级名 |
+
+## 四、这次改了什么
+
+1. **退出进程**：`app.quit()` 在 window close 回调里会被吞 → 改成 `hardQuit()`（延迟 + `app.exit(0)` + kill core + destroy tray）
+2. **平台串台保护**：`listCatalog` 断言 `catalog.platform === id`；界面渲染前也校验一次
+3. **课程名不再被打回班级名**：刷新时用缓存里的课程名兜底
+4. **登录态失效**：只把界面切回「登录」，不删账号
+5. **章节抓取**：回到"等 7 秒再点"的稳版本，只加了"已拿到就提前结束"
