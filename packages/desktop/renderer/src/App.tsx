@@ -20,9 +20,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   rateMode: 'auto',
   nodeGapSec: 3,
   preventSleep: true,
-  autoUpdate: false,
+  autoUpdate: true,
   conflictWarning: true,
-  showDisclaimer: false,
+  showDisclaimer: true,
   videoPane: true,
 };
 
@@ -1960,6 +1960,9 @@ export default function App() {
             2. 「刷新课表」→ 勾选课程（底部显示预计时长）<br />
             3. 「开始刷课」→ 切到刷课台：左边知识点清单、右边当前任务点 + 视频片 + 进度<br />
             4. 随时暂停 / 继续 / 终止；全部完成后弹「刷完了」</p>
+
+          <p><b>首次启动默认</b><br />
+            免责声明、开刷前提醒和启动时检查更新默认开启；已经保存的个人设置会保留原选择。</p>
 
           <p><b>刷课期间的注意事项</b><br />
             · 别在其它浏览器或手机上打开<b>同一门课的章节页</b> —— 学习通的章节凭证是按"账号+章节"发的，

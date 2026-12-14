@@ -55,9 +55,9 @@ const DEFAULT_SETTINGS = {
   rateMode: 'auto',
   nodeGapSec: 3,
   preventSleep: true,
-  autoUpdate: false,
+  autoUpdate: true,
   conflictWarning: true,
-  showDisclaimer: false,
+  showDisclaimer: true,
   videoPane: true,
 };
 let settings = { ...DEFAULT_SETTINGS };

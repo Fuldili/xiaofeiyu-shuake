@@ -7,7 +7,7 @@
 
   <img alt="license" src="https://img.shields.io/badge/license-MIT-263146?style=flat-square">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20x64-4b6fff?style=flat-square">
-  <img alt="version" src="https://img.shields.io/badge/version-1.0.6-2f6f4f?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.7-2f6f4f?style=flat-square">
   <img alt="browser" src="https://img.shields.io/badge/browser-built--in%20(no%20Chrome)-f0a441?style=flat-square">
   <img alt="chaoxing" src="https://img.shields.io/badge/学习通-chaoxing-7da1de?style=flat-square">
   <img alt="yuketang" src="https://img.shields.io/badge/雨课堂-yuketang-7da1de?style=flat-square">
@@ -62,7 +62,7 @@
 
 ## 快速开始
 
-1. 下载 `XiaoFeiYu-1.0.6.exe`（或压缩包解压后的 exe），双击运行
+1. 下载 `XiaoFeiYu-1.0.7.exe`（或压缩包解压后的 exe），双击运行
 2. 侧边栏选「学习通」或「雨课堂」，点「登录」，在弹出的窗口里扫码
 3. 点「刷新课表」，勾选要刷的课，底部会显示预计时长
 4. 点「开始刷课」，界面切成刷课台，实时显示在刷什么
@@ -86,6 +86,7 @@
 - **弹窗 / 关闭行为**：账号、退出确认等弹窗出现时自动收起视频片；隐藏到托盘或最小化时从任务栏关闭窗口会先恢复并聚焦主窗口，再弹出关闭方式选择框
 - **受控更新**：手动检查（或开启启动检查），发现新版先弹窗询问；确认后才下载、校验 SHA256、备份替换并重启
 - **外观可调**：侧边栏、圆角、配色、字号、鲸鱼尾巴，拖一下就生效
+- **首次启动默认**：免责声明、开刷前提醒和启动时检查更新默认开启；已保存的个人设置会保留原选择
 
 ## 倍速与自检
 
