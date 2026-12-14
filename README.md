@@ -36,13 +36,13 @@
 
 <div align="center">
 
-### ⬇️ [**下载最新版（Windows 免安装包）**](https://github.com/Fuldili/xiaofeiyu-shuake/releases/latest)
+### ⬇️ [**下载最新版（Windows 单文件便携版）**](https://github.com/Fuldili/xiaofeiyu-shuake/releases/latest)
 
-解压后双击 exe 即用；不写注册表，卸载 = 删掉程序
+双击 exe 即用；单文件便携版，无需解压或安装；适用于 Windows 10/11 x64；卸载 = 删掉程序 + `%APPDATA%\xiaofeiyu`
 
 </div>
 
-> 首次启动会弹免责声明；没有代码签名，Defender / 360 可能误报，选「仍要运行」或加白名单。
+> 默认启动时显示免责声明（可在设置里关闭）；没有代码签名，Defender / 360 可能误报，选「仍要运行」或加白名单。
 
 ## 这是什么
 
@@ -62,7 +62,7 @@
 
 ## 快速开始
 
-1. 下载 `XiaoFeiYu-1.0.7.exe`（或压缩包解压后的 exe），双击运行
+1. 下载 `XiaoFeiYu-1.0.7.exe`（单文件便携版，无需解压），双击运行
 2. 侧边栏选「学习通」或「雨课堂」，点「登录」，在弹出的窗口里扫码
 3. 点「刷新课表」，勾选要刷的课，底部会显示预计时长
 4. 点「开始刷课」，界面切成刷课台，实时显示在刷什么
