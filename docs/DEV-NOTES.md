@@ -781,7 +781,7 @@ GitHub Release 资产有 `digest: sha256:...` 时一并校验；zip 包用 `Expa
 
 - 清理文档中的姓名、学校名、真实课程名与真实账号；源码里的学校名硬编码改为通用「大学/学院」前缀清洗。
 - README / CHANGELOG / 架构 / 开发笔记同步到 v1.0.5；GitHub 截图使用脱敏示例数据。
-- 注意：旧提交 `d61774c` 与 `2b14cd3` 已包含姓名/学校字符串，且本地 `origin/main` 已在 `d6bd2fc`；工作区修改不能清除这些历史提交，需要单独决定是否重写历史并强推。
+- 历史提交中曾包含姓名/学校/真实课程名；v1.0.7 已统一清洗（见第 54 节）。
 
 ## 53. v1.0.6：弹窗遮挡、学习通登录态、隐藏关闭（2026-12-15）
 
@@ -806,4 +806,19 @@ GitHub Release 资产有 `digest: sha256:...` 时一并校验；zip 包用 `Expa
 ### 其它
 
 - 版本升至 v1.0.6；软件内关于页、README、CHANGELOG、架构文档同步。README 新增登录态持久化、弹窗/关闭行为说明与 FAQ。
-- 旧提交历史仍含姓名/学校；上传前仍需决定是否重写历史。
+- 历史提交中的姓名/学校/真实课程名已由 v1.0.7 的 Git 历史清洗移除。
+
+## 54. v1.0.7：首次启动默认项与 Git 历史清洗（2026-12-15）
+
+### 首次启动默认
+
+- `packages/desktop/main/main.cjs` 与 `packages/desktop/renderer/src/App.tsx` 的 `DEFAULT_SETTINGS` 都改为：`autoUpdate: true`、`conflictWarning: true`、`showDisclaimer: true`。
+- 已保存的 `settings.json` 不会被覆盖；新安装首次启动时才取这组默认值。
+- README、CHANGELOG 和软件内「关于」页同步说明；版本号升到 v1.0.7，重新打包同步到 `D:\Program Files\XiaoFeiYu`。
+
+### Git 历史清洗
+
+- 用 `git filter-branch --tree-filter` 重写全部引用（main + 标签），替换历史文档/注释中的学校名、真实课程名等文字；当前提交树与重写前一致。
+- 重写后用 `git log -S` 等扫描确认新历史不再出现这些词；移除了 `refs/original`，清理 reflog 并做 `git gc --prune=now`。
+- 已 force-push `main` 与现有标签，随后创建 v1.0.7 标签和 Release。
+- 旧对象的历史备份只保存在本机 `D:\DSH\work\course-e2e` 的 bundle 中，没有上传。GitHub 侧旧缓存/旧 Release 附件仍可能在一段时间内按旧连接可达，彻底清除需要平台侧配合。
