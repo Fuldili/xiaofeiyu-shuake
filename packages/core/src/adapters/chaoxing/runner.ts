@@ -560,15 +560,17 @@ async function readAttachments(cards: Frame): Promise<{ attachments: AttachmentL
 }
 
 /** 直接走 HTTP 重新拉 cards，用来核对"这个任务点到底算不算完成" */
-async function fetchNodeStatus(session: BrowserSession, course: ChaoxingCourse, cpi: string, knowledgeId: string): Promise<Array<{ type: string; isPassed: boolean; playTime: number; attDuration: number }>> {
+async function fetchNodeStatus(session: BrowserSession, page: Page, course: ChaoxingCourse, cpi: string, knowledgeId: string): Promise<Array<{ type: string; isPassed: boolean; playTime: number; attDuration: number }>> {
   try {
     const url = 'https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?clazzid=' + course.clazzid +
       '&courseid=' + course.courseid + '&knowledgeid=' + knowledgeId + '&num=0&ut=s&cpi=' + cpi + '&mooc2=1';
-    const res = await session.ctx.request.get(url, {
+    const res = await session.requestGet(url, {
       headers: { referer: 'https://mooc1.chaoxing.com/mycourse/studentstudy' },
       timeout: 20000,
+      page,
     });
-    const text = await res.text();
+    if (!res || res.status !== 200) return [];
+    const text = res.text;
     const m = /mArg\s*=\s*(\{[\s\S]*?\});/.exec(text);
     if (!m) return [];
     const j = JSON.parse(m[1]);
@@ -596,7 +598,7 @@ export async function listPendingVideoNodes(
     const nodes = parseNodes(html).filter(n => n.todo && !SKIP_RE.test(n.title));
     const pending: string[] = [];
     for (const n of nodes) {
-      const st = await fetchNodeStatus(session, course, cpi, n.knowledgeId);
+      const st = await fetchNodeStatus(session, page, course, cpi, n.knowledgeId);
       const vids = st.filter(a => a.type === 'video');
       if (!vids.length) continue;                 // 纯作业/题目节点，跳过不刷
       // isPassed 和 playTime 两个信号一起看：只信 isPassed 会把"其实看完了但没标记"的节点反复重刷
@@ -774,7 +776,7 @@ async function doNode(
     const taskDoneCheck = async (): Promise<boolean> => {
       try {
         const st = await Promise.race([
-          fetchNodeStatus(session, course, cpi, node.knowledgeId),
+          fetchNodeStatus(session, page, course, cpi, node.knowledgeId),
           new Promise<never>((_, reject) => setTimeout(() => reject(new Error('status-timeout')), 4000)),
         ]);
         const v = st.filter(a => a.type === 'video')[myIdx];
@@ -826,7 +828,7 @@ async function doNode(
   let cardsUncredited = false;
   const playedVideos = videoOk.filter(v => v.ok && v.reason !== 'already');
   if (playedVideos.length) {
-    const st = await fetchNodeStatus(session, course, cpi, node.knowledgeId);
+    const st = await fetchNodeStatus(session, page, course, cpi, node.knowledgeId);
     const vids = st.filter(a => a.type === 'video');
     const passedVids = vids.filter(a => a.isPassed);
     if (vids.length && passedVids.length < vids.length) {

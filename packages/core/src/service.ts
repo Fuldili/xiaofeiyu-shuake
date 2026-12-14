@@ -21,7 +21,7 @@ export {
 } from './task';
 export type { StartOptions, EstimateCourse } from './task';
 
-export const VERSION = process.env.CP_APP_VERSION || '1.0.7';
+export const VERSION = process.env.CP_APP_VERSION || '1.0.8';
 
 const catalogs = new Map<string, Catalog>();
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));

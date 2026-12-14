@@ -822,3 +822,28 @@ GitHub Release 资产有 `digest: sha256:...` 时一并校验；zip 包用 `Expa
 - 重写后用 `git log -S` 等扫描确认新历史不再出现这些词；移除了 `refs/original`，清理 reflog 并做 `git gc --prune=now`。
 - 已 force-push `main` 与现有标签，随后创建 v1.0.7 标签和 Release。
 - 旧对象的历史备份只保存在本机 `D:\DSH\work\course-e2e` 的 bundle 中，没有上传。GitHub 侧旧缓存/旧 Release 附件仍可能在一段时间内按旧连接可达，彻底清除需要平台侧配合。
+
+## 55. v1.0.8：预计时长按倍速计算与实时倒计时（2026-12-15）
+
+### 问题原因
+
+- `scanChaoxing` 计算每个知识点的 `remainingSec` 时写死 `rt ? 2 : 4`，不读取开始前选择的倍速，因此选 1x 仍按约 4x 估算。
+- `session.ctx.request` 在 Electron 分区里拿不到完整登录 Cookie，学习通 cards 接口被重定向到登录页，`parseMarg` 读不到附件，估算只剩节点固定开销；这也会让中途复核和自检的 cards 查询拿不到真实状态。
+- 刷课循环只在知识点完成时减去整项 `remainingSec`，视频播放过程中进度不变；`task.estimate` 的缓存键也没有倍速，切换倍速后仍可能命中旧结果。
+
+### 修复
+
+- 新增纯函数模块 `packages/core/src/estimate.ts`：`selectedEstimateRate`、`planItemSec`、`planTotalSec`、`estimateRateKey`、`liveRemainingSec`。
+- `BrowserSession.requestGet` 通过 CDP `Network.getCookies` 取当前 URL 适用的 Cookie，再发 HTTP 请求；扫描附件与 runner 的 `fetchNodeStatus` 都改走它，避免 cards 接口落到登录页。
+- 扫描计划保留原始字段：`videoSec`（1x 剩余视频秒数）、`videoCap`（与 runner 的 hardCap 一致：存在 rt 或禁拖动时为 2，否则 16）和 `fixedSec`（文档 + 节点固定开销）。
+- `task.estimate` 增加 `rateMode`，缓存键和 in-flight 去重按平台 + 课程 + 倍速区分；开始前的预计总时长按所选倍速重算（雨课堂维持固定心跳估算，不受倍速影响）。
+- 学习通开始前预计下拉旁的提示文案标明「按 1x / 2x / 自动最高估算」。
+- `runLoop` 初始剩余改为所有课程计划在所选倍速下的总和；当前知识点开始时启动每秒定时器，从总剩余中扣实际流逝时间并发送 `task.progress`，知识点结束后按该节点真实估算值扣除并清空计时器；任务 finally 中清理定时器。
+- `TaskProgressEvent.remainingSec` 说明改为多课程合计、随运行实时更新。
+
+### 测试
+
+- 新增 `packages/core/test/estimate.test.mjs`，覆盖 1x/2x/8x/auto、课程 2x 限速、雨课堂 fallback、多课程合计、缓存键和实时倒计时。
+- 实测（同一门 18 个待完成知识点的课程）：1x `10240s`、2x `5425s`、8x `1805s`、auto `1203s`；接口修复后 cards 返回 mArg，视频时长被计入。
+- 质量门：`pnpm run typecheck`、`pnpm test`（17 项通过）、`pnpm build`。
+- 版本升到 v1.0.8；打包后同步 `D:\Program Files\XiaoFeiYu` 并创建 GitHub Release。

@@ -171,7 +171,7 @@ function RunPanel(props: RunPanelProps) {
             <>
               已选 <b>{selectedCount}</b> 门课
               {estimating ? <span className="run__dim"> · 正在扫描任务点…</span>
-                : estimate ? <span className="run__dim"> · 预计 {fmtDuration(estimate.totalSec)}（{estimate.todo} 个待完成知识点）</span>
+                : estimate ? <span className="run__dim"> · 预计 {fmtDuration(estimate.totalSec)}（{estimate.todo} 个待完成知识点{platform === 'chaoxing' ? '，按 ' + (rateMode === 'auto' ? '自动最高' : cxRateLabel(rateMode)) + ' 估算' : ''}）</span>
                   : selectedCount > 0 ? <span className="run__dim"> · 时长待计算</span> : null}
               {state === 'done' ? <span className="run__ok"> · 已完成</span> : null}
               {state === 'failed' ? <span className="run__err"> · {error || '任务失败'}</span> : null}
@@ -387,6 +387,7 @@ interface EstimateApiResult { totalSec: number; courses: EstimateApiCourse[]; sk
 function usePlatformEstimate(
   platform: PlatformId,
   courseIds: string[],
+  rateMode: AppSettings['rateMode'],
   blocked: boolean,
   onStart: (platform: PlatformId) => void,
   onDone: (platform: PlatformId, result: EstimateApiResult) => void,
@@ -395,18 +396,26 @@ function usePlatformEstimate(
   const seqRef = useRef(0);
   const idsRef = useRef(courseIds);
   idsRef.current = courseIds;
+  const rateRef = useRef(rateMode);
+  rateRef.current = rateMode;
   const key = [...courseIds].sort().join(',');
+  // 学习通不同倍速的预计独立缓存；雨课堂不使用倍速，保持同一个键
+  const rateKey = platform === 'chaoxing' ? String(rateMode) : '';
   useEffect(() => {
     const seq = ++seqRef.current;
     if (!key || blocked) { onClear(platform); return; }
     onStart(platform);
     const timer = window.setTimeout(() => {
-      void call<EstimateApiResult>('task.estimate', { platform, courseIds: idsRef.current })
+      void call<EstimateApiResult>('task.estimate', {
+        platform,
+        courseIds: idsRef.current,
+        ...(platform === 'chaoxing' ? { rateMode: rateRef.current } : {}),
+      })
         .then((r) => { if (seqRef.current === seq) onDone(platform, r); })
         .catch(() => { if (seqRef.current === seq) onClear(platform); });
     }, 900);
     return () => { window.clearTimeout(timer); };
-  }, [platform, key, blocked, onStart, onDone, onClear]);
+  }, [platform, key, rateKey, blocked, onStart, onDone, onClear]);
 }
 
 /* ---------------- 平台页 ---------------- */
@@ -1718,8 +1727,8 @@ export default function App() {
   }, [setEstimateFor, setEstimatingFor]);
   const cxBlocked = (() => { const s = runStateByP.chaoxing || 'idle'; return s === 'running' || s === 'paused' || s === 'stopping'; })();
   const ykBlocked = (() => { const s = runStateByP.yuketang || 'idle'; return s === 'running' || s === 'paused' || s === 'stopping'; })();
-  usePlatformEstimate('chaoxing', chaoxingSelected, cxBlocked, estimateStart, estimateDone, estimateClear);
-  usePlatformEstimate('yuketang', yuketangSelected, ykBlocked, estimateStart, estimateDone, estimateClear);
+  usePlatformEstimate('chaoxing', chaoxingSelected, settings.rateMode, cxBlocked, estimateStart, estimateDone, estimateClear);
+  usePlatformEstimate('yuketang', yuketangSelected, settings.rateMode, ykBlocked, estimateStart, estimateDone, estimateClear);
 
   const startRun = useCallback(async () => {
     if (!activePlatform || !activeSelected.length) return;
@@ -1944,6 +1953,7 @@ export default function App() {
 
           <p><b>能做什么</b><br />
             · 学习通：真实播放，无限制课程最高 <b>16x</b>；受限课程自动压到 2x、再不行 1x<br />
+            · 开始刷课前按所选倍速估算时长；刷课台的预计剩余会实时倒计时，多门课显示合计<br />
             · 每个视频播完都会回查服务端（isPassed + playTime），没认可就整门课降速重刷；播放途中也会定时复核，累计观看时长已经达标时直接切到下一个任务点<br />
             · 雨课堂：伪造心跳上报，不用真的看完，一个视频十几秒<br />
             · 双平台可以同时刷，互不影响；每门课独立计算降速<br />

@@ -9,8 +9,13 @@ import * as pool from './sessionPool';
 import * as authStore from './authStore';
 import { ADAPTERS } from './registry';
 import type { BrowserSession } from './browser/session';
+import type { Page } from 'playwright-core';
 import { mapLimit } from './util/concurrency';
 import { enqueueOp, bumpEpoch, epochOf, opKey, queueIdle } from './platformOps';
+import {
+  estimateRateKey, liveRemainingSec, planItemSec, planTotalSec,
+  type EstimateRateMode,
+} from './estimate';
 import {
   runCourse as runChaoxing,
   parseNodes, parseCourseProgress, fetchChapterHtml,
@@ -61,6 +66,7 @@ interface AttachmentInfo {
   dur: number;
   played: number;
   rt?: string;
+  fastforward?: string | boolean;
   face: number;
 }
 
@@ -69,6 +75,12 @@ interface PlanItem {
   key: string;
   title: string;
   remainingSec: number;
+  /** 学习通：1x 下未看的视频秒数（雨课堂不填） */
+  videoSec?: number;
+  /** 学习通：该知识点允许的最高倍速，受 rt / 禁拖动限制（2 或 16） */
+  videoCap?: number;
+  /** 文档、PPT 等不随倍速变化的固定耗时 */
+  fixedSec?: number;
 }
 
 interface CourseScan {
@@ -106,6 +118,8 @@ interface Slot {
   allDone?: boolean;
   remaining?: number;
   humanNotified?: boolean;
+  /** 刷课台实时倒计时；任务结束时在 startTask finally 里清理 */
+  remainingTimer?: ReturnType<typeof setInterval> | null;
 }
 
 const slots = new Map<PlatformId, Slot>();
@@ -206,6 +220,7 @@ function parseMarg(text: string): AttachmentInfo[] {
       dur: Number(a.attDuration) || 0,
       played: Math.round((Number(a.playTime) || 0) / 1000),
       rt: a.property ? a.property.rt : undefined,
+      fastforward: a.property ? a.property.fastforward : undefined,
       face: Array.isArray(a.randomFaceCaptureTimeList) ? a.randomFaceCaptureTimeList.length : 0,
     }));
   } catch {
@@ -214,14 +229,12 @@ function parseMarg(text: string): AttachmentInfo[] {
 }
 
 /** 直接打 cards 接口拿任务点信息，比进页面快 100 倍（实测 50~200ms 一个） */
-async function fetchAttachments(session: BrowserSession, course: ChaoxingCourse, knowledgeId: string): Promise<AttachmentInfo[]> {
+async function fetchAttachments(session: BrowserSession, page: Page, course: ChaoxingCourse, knowledgeId: string): Promise<AttachmentInfo[]> {
   const headers = { referer: 'https://mooc1.chaoxing.com/mycourse/studentstudy' };
   for (const version of [CARDS_VERSION, '']) {
-    const res = await session.ctx.request
-      .get(cardsUrl(course, knowledgeId, version), { headers, timeout: 20000 })
-      .catch(() => null);
-    if (!res || res.status() !== 200) continue;
-    const atts = parseMarg(await res.text());
+    const res = await session.requestGet(cardsUrl(course, knowledgeId, version), { headers, timeout: 20000, page });
+    if (!res || res.status !== 200) continue;
+    const atts = parseMarg(res.text);
     if (atts.length) return atts;
   }
   return [];
@@ -239,24 +252,35 @@ async function scanChaoxing(session: BrowserSession, base: CourseScan): Promise<
     const todo = nodes.filter((n: RawNode) => n.todo && !SKIP_TITLE.test(n.title));
 
     const plan = await mapLimit(todo, SCAN_CONCURRENCY, async (n): Promise<PlanItem> => {
-      const atts = await fetchAttachments(session, course, n.knowledgeId);
-      let sec = 0;
+      const atts = await fetchAttachments(session, page, course, n.knowledgeId);
+      let videoSec = 0;
+      let docSec = 0;
       for (const a of atts) {
         if (a.type === 'video') {
-          // rt 存在 = 该课程锁 2x，否则 4x（与 runner 的判定保持一致）
-          const rate = a.rt ? 2 : 4;
-          sec += Math.max(0, a.dur - a.played) / rate;
+          videoSec += Math.max(0, a.dur - a.played);
         } else {
-          sec += DOC_TASK_SEC;
+          docSec += DOC_TASK_SEC;
         }
       }
-      return { key: n.knowledgeId, title: n.title, remainingSec: Math.round(sec) + NODE_OVERHEAD_SEC };
+      // 与 runner 的 hardCap 保持一致：rt 或禁拖动 → 2x，否则 16x；最终速度取所选倍率与之较小值
+      const rtLocked = atts.some(a => a.rt !== undefined && a.rt !== '' && a.rt !== null);
+      const noDrag = atts.some(a => a.fastforward === 'false' || a.fastforward === false);
+      const item: PlanItem = {
+        key: n.knowledgeId,
+        title: n.title,
+        remainingSec: 0,
+        videoSec,
+        videoCap: rtLocked || noDrag ? 2 : 16,
+        fixedSec: docSec + NODE_OVERHEAD_SEC,
+      };
+      item.remainingSec = planItemSec(item, 'auto');
+      return item;
     });
 
     const scan: CourseScan = {
       ...base,
       plan,
-      remainingSec: plan.reduce((s, p) => s + p.remainingSec, 0),
+      remainingSec: planTotalSec(plan, 'auto'),
       done: prog ? prog.done : 0,
       total: prog ? prog.total : nodes.length,
       at: Date.now(),
@@ -313,15 +337,22 @@ const ESTIMATE_RESULT_TTL_MS = 20_000;
 const estimateCache = new Map<string, { at: number; result: EstimateResult }>();
 const estimateInflight = new Map<string, Promise<EstimateResult>>();
 interface EstimateResult { totalSec: number; courses: EstimateCourse[]; skipped?: boolean }
-
-function estimateKey(platform: PlatformId, account: string, courseIds: string[]): string {
-  return platform + '|' + account + '|' + [...courseIds].sort().join(',');
+interface EstimateOptions {
+  platform: PlatformId;
+  courseIds: string[];
+  rateMode?: EstimateRateMode;
 }
 
-export function estimateTask(opts: { platform: PlatformId; courseIds: string[] }): Promise<EstimateResult> {
+function estimateKey(platform: PlatformId, account: string, courseIds: string[], rateMode?: EstimateRateMode): string {
+  const rateKey = platform === 'chaoxing' ? estimateRateKey(rateMode) : '';
+  return platform + '|' + account + '|' + rateKey + '|' + [...courseIds].sort().join(',');
+}
+
+export function estimateTask(opts: EstimateOptions): Promise<EstimateResult> {
   if (!opts.courseIds || !opts.courseIds.length) return Promise.resolve({ totalSec: 0, courses: [] });
   const account = authStore.activeAccount(opts.platform);
-  const key = estimateKey(opts.platform, account, opts.courseIds);
+  const rateMode = opts.platform === 'chaoxing' ? opts.rateMode : undefined;
+  const key = estimateKey(opts.platform, account, opts.courseIds, rateMode);
   const hit = estimateCache.get(key);
   if (hit && Date.now() - hit.at < ESTIMATE_RESULT_TTL_MS) return Promise.resolve(hit.result);
   const running = estimateInflight.get(key);
@@ -329,7 +360,7 @@ export function estimateTask(opts: { platform: PlatformId; courseIds: string[] }
   const opK = opKey(opts.platform, account);
   // 用户来选课了，让后台进度同步让位；同平台操作排队，但另一平台完全并行
   bumpEpoch(opK);
-  const p = enqueueOp(opK, () => doEstimate(opts)).then((result) => {
+  const p = enqueueOp(opK, () => doEstimate({ ...opts, rateMode })).then((result) => {
     estimateCache.set(key, { at: Date.now(), result });
     return result;
   }).finally(() => { estimateInflight.delete(key); });
@@ -337,7 +368,7 @@ export function estimateTask(opts: { platform: PlatformId; courseIds: string[] }
   return p;
 }
 
-async function doEstimate(opts: { platform: PlatformId; courseIds: string[] }): Promise<{ totalSec: number; courses: EstimateCourse[]; skipped?: boolean }> {
+async function doEstimate(opts: EstimateOptions): Promise<{ totalSec: number; courses: EstimateCourse[]; skipped?: boolean }> {
   if (!opts.courseIds || !opts.courseIds.length) return { totalSec: 0, courses: [] };
   if (opts.courseIds.length > ESTIMATE_MAX_COURSES) {
     return { totalSec: 0, courses: [], skipped: true };
@@ -362,9 +393,10 @@ async function doEstimate(opts: { platform: PlatformId; courseIds: string[] }): 
       }
       const base = resolveCourse(opts.platform, id);
       const scan = await getScan(session, base);
+      const remainingSec = planTotalSec(scan.plan, opts.platform === 'chaoxing' ? opts.rateMode : undefined);
       courses.push({
         courseId: scan.courseId, name: scan.courseName,
-        done: scan.done, total: scan.total, todo: scan.plan.length, remainingSec: scan.remainingSec,
+        done: scan.done, total: scan.total, todo: scan.plan.length, remainingSec,
       });
     }
     return { totalSec: courses.reduce((s, x) => s + x.remainingSec, 0), courses };
@@ -471,7 +503,14 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
 
   const total = list.reduce((s, x) => s + x.plan.length, 0);
   let done = 0;
-  let remaining = list.reduce((s, x) => s + x.remainingSec, 0);
+  const estimateRateMode = opts.prefs?.rateMode;
+  let remaining = list.reduce((s, sc) => s + planTotalSec(sc.plan, estimateRateMode), 0);
+  // 当前知识点的预计剩余和开始时间；每秒从总剩余里扣实际流逝的时间
+  let activeNodeEstimate = 0;
+  let activeNodeStartedAt = 0;
+  const currentRemainingSec = (): number => activeNodeStartedAt > 0
+    ? liveRemainingSec(remaining, activeNodeEstimate, (Date.now() - activeNodeStartedAt) / 1000)
+    : remaining;
 
   st.progress = {
     platform: opts.platform,
@@ -503,6 +542,15 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
     nodes: list.flatMap(s => s.plan.map(p => ({ key: p.key, title: p.title }))),
   });
 
+  if (st.remainingTimer) clearInterval(st.remainingTimer);
+  st.remainingTimer = setInterval(() => {
+    if (ctrl.signal.aborted || !st.progress) return;
+    const next = Math.round(currentRemainingSec());
+    if (next === st.progress.remainingSec) return;
+    st.progress = { ...st.progress, remainingSec: next };
+    emit(EV.taskProgress, st.progress);
+  }, 1000);
+
   let consecutiveFail = 0;
   const courseStats = new Map<string, CourseLiveStats>();
   let currentCourseIndex = 0;
@@ -517,8 +565,10 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
     }
     else if (reason !== 'aborted') consecutiveFail++;
 
+    activeNodeEstimate = 0;
+    activeNodeStartedAt = 0;
     const p = scan.plan.find(x => x.key === key);
-    if (p) remaining = Math.max(0, remaining - p.remainingSec);
+    if (p) remaining = Math.max(0, remaining - planItemSec(p, estimateRateMode));
     done++;
     const live = courseStats.get(scan.courseId) || { done: scan.done, total: scan.total, planDone: 0, planTotal: scan.plan.length };
     if (reason !== 'aborted') live.planDone = Math.min(live.planTotal, live.planDone + 1);
@@ -531,7 +581,7 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
       done,
       total,
       current: title,
-      remainingSec: Math.round(remaining),
+      remainingSec: Math.round(currentRemainingSec()),
       courseDone: live.done,
       courseTotal: live.total,
       coursePlanDone: live.planDone,
@@ -570,7 +620,7 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
       done,
       total,
       current: live.planTotal > 0 ? '准备中' : '本门课待完成任务点已处理完',
-      remainingSec: Math.round(remaining),
+      remainingSec: Math.round(currentRemainingSec()),
       video: undefined,
       courseDone: live.done,
       courseTotal: live.total,
@@ -590,13 +640,19 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
             signal: ctrl.signal,
             onLog: (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
             onNodeStart: (node) => {
+              const p = scan.plan.find(x => x.key === node.knowledgeId);
+              activeNodeEstimate = p ? planItemSec(p, estimateRateMode) : 0;
+              activeNodeStartedAt = p ? Date.now() : 0;
               if (!st.progress) return;
-              st.progress = { ...st.progress, current: node.title || node.knowledgeId, video: undefined };
+              st.progress = {
+                ...st.progress, current: node.title || node.knowledgeId, video: undefined,
+                remainingSec: Math.round(currentRemainingSec()),
+              };
               emit(EV.taskProgress, st.progress);
             },
             onVideoTick: (v) => {
               if (!st.progress) return;
-              st.progress = { ...st.progress, video: v };
+              st.progress = { ...st.progress, video: v, remainingSec: Math.round(currentRemainingSec()) };
               emit(EV.taskProgress, st.progress);
             },
             rateMode: opts.prefs?.rateMode,
@@ -622,13 +678,19 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
             signal: ctrl.signal,
             onLog: (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
             onNodeStart: (n) => {
+              const p = scan.plan.find(x => x.key === n.leafId);
+              activeNodeEstimate = p ? planItemSec(p, estimateRateMode) : 0;
+              activeNodeStartedAt = p ? Date.now() : 0;
               if (!st.progress) return;
-              st.progress = { ...st.progress, current: n.title || n.leafId, video: undefined };
+              st.progress = {
+                ...st.progress, current: n.title || n.leafId, video: undefined,
+                remainingSec: Math.round(currentRemainingSec()),
+              };
               emit(EV.taskProgress, st.progress);
             },
             onVideoTick: (v) => {
               if (!st.progress) return;
-              st.progress = { ...st.progress, video: v };
+              st.progress = { ...st.progress, video: v, remainingSec: Math.round(currentRemainingSec()) };
               emit(EV.taskProgress, st.progress);
             },
             nodeGapMs: opts.prefs?.nodeGapSec ? [opts.prefs.nodeGapSec * 1000, opts.prefs.nodeGapSec * 1000 + 1000] : undefined,
@@ -713,7 +775,7 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
           courseDone: live.done, courseTotal: live.total,
           coursePlanDone: 0, coursePlanTotal: selfTotal,
           courseIndex: ci, courseCount: list.length,
-          remainingSec: Math.round(remaining),
+          remainingSec: Math.round(currentRemainingSec()),
         };
         emit(EV.taskProgress, st.progress);
         await runChaoxing(sessionRef.current, sc.cx as ChaoxingCourse, {
@@ -785,7 +847,7 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
           courseDone: live.done, courseTotal: live.total,
           coursePlanDone: 0, coursePlanTotal: selfTotal,
           courseIndex: ci, courseCount: list.length,
-          remainingSec: Math.round(remaining),
+          remainingSec: Math.round(currentRemainingSec()),
         };
         emit(EV.taskProgress, st.progress);
         await runCourse(sessionRef.current, { classroomId: String((sc.yk as any)?.classroomId || sc.courseId), name: sc.courseName }, {
@@ -907,6 +969,10 @@ export async function startTask(opts: StartOptions): Promise<void> {
       warn('task', '任务异常: ' + err.message);
     } finally {
       clearInterval(watchdog);
+      if (st.remainingTimer) {
+        clearInterval(st.remainingTimer);
+        st.remainingTimer = null;
+      }
       await pool.release(platform, authStore.activeAccount(platform)).catch(() => { });
       st.loopPromise = null;
       // 结束事件带上自检结论，界面据此弹"刷完了"

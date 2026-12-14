@@ -241,7 +241,7 @@ export interface TaskProgressEvent {
   /** 本次计划处理的知识点数 */
   total: number;
   current: string;
-  /** 预计剩余秒数（按 attDuration ÷ 倍速 累加，含单节点固定开销） */
+  /** 预计剩余秒数（本次任务所有课程合计；按开始刷课所选倍速估算，并随运行实时更新） */
   remainingSec: number;
   /** 正在播的那个视频的实时进度 */
   video?: TaskVideoProgress;

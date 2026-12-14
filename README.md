@@ -7,7 +7,7 @@
 
   <img alt="license" src="https://img.shields.io/badge/license-MIT-263146?style=flat-square">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20x64-4b6fff?style=flat-square">
-  <img alt="version" src="https://img.shields.io/badge/version-1.0.7-2f6f4f?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.8-2f6f4f?style=flat-square">
   <img alt="browser" src="https://img.shields.io/badge/browser-built--in%20(no%20Chrome)-f0a441?style=flat-square">
   <img alt="chaoxing" src="https://img.shields.io/badge/学习通-chaoxing-7da1de?style=flat-square">
   <img alt="yuketang" src="https://img.shields.io/badge/雨课堂-yuketang-7da1de?style=flat-square">
@@ -62,7 +62,7 @@
 
 ## 快速开始
 
-1. 下载 `XiaoFeiYu-1.0.7.exe`（单文件便携版，无需解压），双击运行
+1. 下载 `XiaoFeiYu-1.0.8.exe`（单文件便携版，无需解压），双击运行
 2. 侧边栏选「学习通」或「雨课堂」，点「登录」，在弹出的窗口里扫码
 3. 点「刷新课表」，勾选要刷的课，底部会显示预计时长
 4. 点「开始刷课」，界面切成刷课台，实时显示在刷什么
@@ -75,6 +75,7 @@
 - **只刷视频，不刷题**：测验、作业、考试不碰，遇到直接跳过
 - **双平台同时刷**：学习通和雨课堂各跑各的，互不影响
 - **倍速阶梯**：学习通最高 16x，服务端不认就自动降到 2x，再不行降到 1x；可选 0.75x / 1.5x 低速保险档。雨课堂按原心跳方式，不使用倍速档位
+- **预计时长**：开始刷课前按所选倍速计算预计总时长；刷课台「预计剩余」实时倒计时，多门课合计显示
 - **每门课独立降速**：A 课被压到 2x，B 课仍从最高速开始
 - **中途完成即跳过**：降速重刷时每 4 秒回查当前视频任务点；如果上次高倍速累计的观看时长已经达标，立刻结束当前视频并进入下一个任务点，不再从头等播完
 - **收尾自检**：一轮跑完重新核对任务点，把漏掉的视频补刷一遍

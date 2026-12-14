@@ -149,6 +149,31 @@ export class BrowserSession {
     } catch { /* 某些页面还没 attach 好，忽略 */ }
   }
 
+  /**
+   * 带浏览器会话 Cookie 的 HTTP GET。
+   * Playwright 的 ctx.request 在 Electron 分区里拿不到全部登录 Cookie，
+   * 直接请求学习通 cards 接口会被重定向到登录页；这里从 CDP 取当前 URL 适用的 Cookie。
+   */
+  async requestGet(url: string, opts: { headers?: Record<string, string>; timeout?: number; page?: Page } = {}): Promise<{ status: number; text: string } | null> {
+    try {
+      const page = opts.page || await this.page();
+      const cdp = await this.ctx.newCDPSession(page);
+      let cookies: Array<{ name: string; value: string }> = [];
+      try {
+        const got = await cdp.send('Network.getCookies', { urls: [url] });
+        cookies = (got.cookies || []) as Array<{ name: string; value: string }>;
+      } finally {
+        await cdp.detach().catch(() => { });
+      }
+      const headers: Record<string, string> = { ...(opts.headers || {}) };
+      if (cookies.length) headers.Cookie = cookies.map(c => c.name + '=' + c.value).join('; ');
+      const res = await this.ctx.request.get(url, { headers, timeout: opts.timeout || 20000 });
+      return { status: res.status(), text: await res.text() };
+    } catch {
+      return null;
+    }
+  }
+
   async setVisible(visible: boolean, embedded = false): Promise<void> {
     try {
       process.stdout.write(JSON.stringify({ type: 'host', id: Math.floor(Math.random() * 1e6), action: 'visible', platform: this.platform, account: this.account, visible, embedded }) + '\n');
