@@ -1,6 +1,8 @@
-﻿# 开发笔记 / 环境坑
+# 开发笔记 / 环境坑
 
 > 这些是 M0 搭建过程中真实踩到的，不是理论。
+>
+> **历史说明（2026-12-14）**：下面涉及系统 Chrome/Edge、`profiles/`、登录态迁移、`browserEngine`、`CP_CHROME_PATH` 的段落都是旧引擎时代的记录，现已废弃；当前架构以 `docs/ARCHITECTURE.md` 为准。第 38 节起是内置浏览器收尾阶段的新坑。
 
 ## 1. pnpm 10+ 默认不跑依赖的构建脚本
 
@@ -223,14 +225,14 @@ core 里所有路径都从 `DATA_ROOT` 派生，没有硬编码盘符。
 ## 15. 任务点不通过的真正原因（M4 关键发现）
 
 现象：视频 `playTime` 已经等于 `attDuration`（100%），但 `isPassed` 一直是 `false`，
-章节树里那个知识点也还是「待完成」。某课程卡在 60/64 就是这个。
+章节树里那个知识点也还是「待完成」。真实课程卡在 60/64 就是这个。
 
 原因：我们的播放循环在 `currentTime >= duration - 1` 就跳去下一个视频，
 **早了 1 秒**。播放器没走到真正的 `ended`，就不会发最后那条 `isdrag=4` 的收尾上报，
 服务端只记 playTime、不给通过。
 
 修法：到了结尾再等它自己 `ended`（最多 6 秒），然后多等 2.5 秒让上报发出去。
-改完某课程 60/64 → **64/64**。
+改完真实课程 60/64 → **64/64**。
 
 ## 16. 图标：GIF → ICO 不装 PIL
 
@@ -267,7 +269,7 @@ M3 时 `github.com` 连不上，portable 目标直接卡死。这次网络恢复
 `{"msg":"XTBZ IS REQUIRED","error_code":40000}`——服务端要一个前端生成的 `XTBZ` 头。
 
 所以只能"借页面之手"：打开分数页 `/v2/web/studentLog/{classroom}?university_id=..&platform_id=..&tab=student_school_report`，
-监听页面自己发的 chapter / schedule 响应。这两个参数目前有默认值（不同学校可能需要调整）。
+监听页面自己发的 chapter / schedule 响应。这两个参数目前有默认值（不同学校/课程可能需要调整）。
 
 ### 19.2 新页面必须 bringToFront，否则不发心跳
 
@@ -300,7 +302,7 @@ headless 下也一样。
 
 ## 20. 雨课堂实测（M6）
 
-在「雨课堂验收课」（classroomId `<CLASSROOM_ID>`，108 个视频、0 完成）上真跑了 2 个：
+在实测课程（classroomId `<CLASSROOM_ID>`，108 个视频、0 完成）上真跑了 2 个：
 
 ```
 [1/2] 材料断裂韧性的研究背景 (已有 0.0%)
@@ -589,3 +591,219 @@ Chromium 没机会把 partition 的 Cookie 刷到磁盘。
 
 Electron 默认 UA 带 `Electron/45.5.0`，雨课堂直接返回 404 → 空白页。
 修法：`app.userAgentFallback` + 每个宿主窗口 `setUserAgent` 都换成正常 Chrome UA。
+
+## 38. 工作区迁移后 pnpm 链接仍指向旧目录（2026-12-14）
+
+表现：`pnpm run typecheck` 报 `packages/shared/node_modules/typescript/bin/tsc` 不存在；`node_modules` 里的 junction 指向已删除的 `D:\DSH_NO.2\...`。
+处理：在项目根用 `CI=true pnpm install --frozen-lockfile` 重建依赖链接；不要手工改 node_modules。
+
+## 39. 内置浏览器宿主窗口必须按身份选，不能取“最后一个 page”
+
+所有宿主 BrowserWindow 在 `connectOverCDP()` 的同一个 BrowserContext 里；多平台/多账号时 `ctx.pages()` 的顺序不可靠，`session.page()` 取最后一个非 `file:` 页面会把雨课堂登录导航到学习通的宿主窗口，用户看到的就是 **雨课堂登录纯白框**。
+修复：`host-preload.cjs` 通过 `additionalArguments` 给每个宿主窗口注入 `--cp-host-key=<platform>-<account>` 并用 contextBridge 暴露 `window.__cpHostKey`；core 的 `BrowserSession.hostPages()` 按 key 查找并缓存页面，找不到就轮询，禁止用 `ctx.newPage()` 兜底。
+同时：新建宿主窗口也要设置 1000×720（之前只对“已存在的窗口”设了尺寸，首次登录仍是 640×360）。
+
+## 40. 内置引擎的退出登录 / 清缓存仍删系统 profile
+
+`session.logout` 和 `session.clearCache` 以前删 `%APPDATA%\xiaofeiyu\profiles\...`；内置引擎实际登录态在 `Partitions/<platform>-<account>`，导致“退出当前账号”之后点登录会自动用旧 Cookie 直接登回去。
+修复：core 通过 hostBridge 发 `clearPartition` 给主进程，由 Electron `session.fromPartition('persist:...')` 执行 `clearStorageData()` / `clearCache()`；退出账号用 all，清缓存用 cache（保留登录）。
+
+## 41. 更新替换脚本的启动方式
+
+- Node 在 Windows 上 `spawn('powershell.exe', args, { detached: true, stdio: 'ignore', windowsHide: true })` 在这台机器上会导致 PowerShell 不执行脚本就退出（0）；`detached` 是元凶。
+- `powershell.exe -WindowStyle Hidden -Command ...` 直接调用也可能挂起；不要把这个参数传给直接 spawn 的 powershell。
+- 可用方案：主进程先用 `execFileSync('powershell.exe', ['-EncodedCommand', ...])` 同步起一个小启动器，启动器里 `Start-Process powershell.exe -ArgumentList <helper args> -WindowStyle Hidden`；Start-Process 拉起的子进程能跨父进程退出存活。
+- 替换脚本等旧 Electron PID 和便携壳父 PID 都退出后再复制；备份 `.bak`，启动后等 8 秒，退出码非 0 则从 `.bak` 恢复再启动。
+
+## 42. 更新包与校验
+
+GitHub Release 资产有 `digest: sha256:...` 时一并校验；zip 包用 `Expand-Archive` 解到临时目录再取最大 exe，验证 MZ 头。下载路径只允许 github.com / objects.githubusercontent.com / release-assets.githubusercontent.com；测试时用 `CP_UPDATE_ALLOW_LOCAL=1` 放行回环地址。
+
+## 43. 切平台时选课估算中断、切回重复扫描（2026-12-15）
+
+- 根因一：Electron 下每个账号只有一个宿主 BrowserWindow；旧代码把宿主 page 当普通标签页频繁 `page.close()`（适配器、`syncProgress`、`listChapters`、`scanChaoxing`）。关 page 等于关窗口，后续操作被迫重建宿主窗口，扫描/登录看起来“断了”。现在统一改调 `session.releasePage()`（空操作），并在 `BrowserSession.resolveHostPage()` 里对被意外销毁的宿主窗口每 2 秒重发一次 `ensure` 自动补建。
+- 根因二：`task.estimate` 原来共用一个全局 `estimateChain`，跨平台串行；UI 的估算 effect 只服务当前平台，切走时 `alive=false` 丢弃结果，切回又发一次。现在：
+  - 新增 `packages/core/src/platformOps.ts`：`opKey(platform, account)` 粒度的串行队列 + `bumpEpoch/epochOf` 中断信号 + `queueIdle`。同平台账号内的登录、估算、进度同步、章节列表串行；不同平台互不阻塞。
+  - `task.estimate` 按平台/账号/课程集缓存 20 秒、合并并发请求；运行在平台队列里，可被新的用户操作打断；`startTask` 不再等待全局 `estimateChain`。
+  - renderer 增加 `usePlatformEstimate`，学习通/雨课堂各一份，只在“该平台选课 key / 平台任务状态”变化时防抖 900ms 请求，切平台不取消、结果回写对应平台。
+  - `login/logout/switchAccount/clearCache/closePlatform` 和后台 `syncProgress` 协同队列：写操作前后 bump epoch / 等队列，长同步在循环课程之间让位。
+- 实测：雨课堂选 1 门后立刻切学习通再切回，估算仍在后台完成并显示（43 个待完成知识点，预计 20 分钟）；连着切 6 次平台，结果不变、没有重扫、宿主窗口未重建。修掉 page.close 后，雨课堂进度同步 31 门课用 74 秒完成并更新 5 门（修复前 3.5 分钟、更新 0 门）。
+
+## 44. 连续登录时的关不掉白框（2026-12-15）
+
+- 已修掉几条会直接造成白框的路径：
+  - 登录失败/超时的 catch 里现在释放会话并向主进程发 `visible:false` 隐藏宿主窗口；不再留下无边框、关不掉的等待窗口。
+  - 宿主窗口不再被后台进度同步/估算的 `page.close()` 关掉（见第 43 节）。
+  - 宿主 BrowserWindow 创建即设深色底色占位；站点 `window.open` 被 `setWindowOpenHandler` 拦截：http(s) 在当前宿主页打开，记 `host popup`，不再弹未托管窗口。
+  - 主进程单实例锁加固：没拿到锁的进程在 `whenReady` 直接 return，不 spawn core、不创建窗口。
+- 实测：学习通登录窗口等待期间再启动雨课堂登录（已有 cookie 自动成功），两个宿主窗口分别 `visible` 正常，无 `about:blank` 白页；学习通 3.5 秒超时后两个窗口都回到隐藏，任务状态不受影响。
+- 注：修此问题时本机学习通登录态正好过期，扫码后可再跑一次“学习通扫码成功 → 立即登录雨课堂”的完整真人链路。
+
+## 45. 开始刷课按钮左侧的倍速选择（2026-12-15）
+
+- `RunPanel` 的「开始刷课」左侧加 `select.run__rate`：自动最高 / 1x / 2x / 4x / 8x / 16x；设置里已有自定义数值（如 5）会动态补进选项。
+- 与 `settings.rateMode` 是同一个持久化值：`onRateMode` 调 `updateSetting({rateMode})`；设置页的数值框同步变化。`doStart` 仍把 `settings.rateMode` 传给 `task.start`，只影响下一轮任务的初始倍速。
+- 实测：切到 4x 后设置页数字框变成 4，再切回自动最高，选择器恢复 `auto`；任务运行时该下拉为禁用状态。
+
+## 46. 人工验证/浏览器异常自动处理（2026-12-15）
+
+- 学习通/雨课堂适配器在页面落到登录/风控/验证页时抛 `CAPTCHA`/`NEED_LOGIN`；页面被关闭或崩溃时尽快抛 `NO_BROWSER`（包括等待循环内部，不再白等 24 秒）。
+- 任务循环统一处理：
+  - 开任务的初始课程扫描也纳入重试（最多 3 次），同样支持人工验证；任务中段的课程循环保持重试。
+  - `NO_BROWSER`/一般错误：释放并重建会话，2 秒后重试（主进程 `ensure` 会自动重建被关掉的宿主窗口）。
+  - `CAPTCHA`/`NEED_LOGIN`：把会话切成可见 1000×720，通过 `task.human` 发提示，每 2 秒检查页面是否离开登录/验证态，处理完自动重新切回后台并继续（最长等待 15 分钟）。
+  - UI 在 `task.human` 收到原因时弹全局 toast，提示在另一个平台时也能看见；`TaskView` 显示提示条；人工等待期间渲染层暂停 400ms 的 `hostBounds` 贴片，避免把用户要操作的窗口抢回视频片。节点成功后再发空 reason 清掉提示。
+- 实测（雨课堂真实账号）：
+  - 强关任务宿主 page 后 4 秒内宿主窗口被重建，任务继续 running，待完成任务点数量正确推进。
+  - 用路由把视频页替换成带“请完成验证”的测试页：约 30 秒后任务自动打开 1000×721 可视化窗口，UI 出现“需要你处理”；把页面导航回正常首页后，任务自动继续并在第一个视频成功后清除提示（实测 done 0 → 1，26 秒）。
+  - 真实雨课堂任务点单节点跑通（待完成 43 → 37，单节点进度 done 1/38）。
+
+## 47. 收尾自检单课程上限 & 单元测试（2026-12-15）
+
+- 收尾自检（学习通/雨课堂的补刷）现在也把 `maxPerCourse` 传给补刷调用，避免测试/CLI 用 `max=N` 时补刷阶段把整门课又刷一遍。
+- 新增可测试的纯函数并补单测：
+  - `chaoxing/runner.ts`：`startRateFor`（每门课的初始倍速）、`nextCourseRate`（2x → 1x 阶梯）、`isAttachmentDone`（isPassed + 98% playTime）、`shouldSkipNodeAsDone`（整章完成且只剩作业/题目）、`decideNodeOutcome`（视频/文档/作业混排最终判定）。
+  - `platformOps.test.mjs`：同平台串行、跨平台并发、epoch 作废旧任务、queueIdle。
+- 运行结果：`pnpm run typecheck` 通过；`pnpm test` 13 项全过（3 项并发纯函数、3 项队列、4 项学习通判定、3 项更新辅助）；`pnpm build` 通过。
+- 学习通真实刷课用例（双平台同时刷、真实视频降速重试、多视频/PPT/作业混排）本轮未能在真账号上跑完：学习通 cookie 已失效，多次弹出扫码窗口等待用户扫码未果。代码侧用单测覆盖了判定/倍速逻辑，登录后补跑真实用例即可。
+
+## 48. 学习通核心逻辑本地夹具回归（2026-12-15）
+
+学习通真实 cookie 失效后，用独立 Electron 窗口 + Playwright 路由搭了一个不访问真实网站的夹具，直接驱动编译后的 `runCourse()`，验证真实 runner 的页面流程与判定（不是只测纯函数）：
+
+- 夹具脚本：`D:\DSH\work\course-e2e\cx-fixture-site.cjs`、`cx-fixture-e2e.cjs`（独立 `cx-fixture-app` 窗口；不纳入常驻 `pnpm test`，运行约 3 分钟）。
+- 模拟页面包含真实的入口/章节 iframe、`toOld()` 创建 cards iframe、`window.mArg` 任务点、视频 iframe、PPT iframe、作业标记；视频元素用可控时钟模拟播放并按当前倍速上报 `/multimedia/log`，服务端按回执驱动 cards 复核（16x 时故意返回 `isPassed=false`，2x 返回 true）。
+- 实测结果（全部断言通过）：
+  - 已看完的两个视频：整节点直接跳过（`already-done`，2/2）。
+  - 双视频章节：第 1 个已完成跳过，第 2 个播放后复核 2/2。
+  - 仅文档/PPT：滚动阅读后节点成功（docs=1，ok）。
+  - 仅作业：`work-only`，计入 skipped，不影响后续节点。
+  - 16x 不被认可：自动降到 2x 重刷同节点，2x 回执通过后节点成功，日志出现“改用 2x，本节点重刷”。
+  - 下一门课：A 课降速到 2x 后，B 课日志仍为“这门课从 x16 开始”。
+- 加上前面的 13 项单测，学习通核心逻辑（跳过/多视频/文档/作业/降速/每课重置）已有代码级和 runner 级证据；仍需用户扫码后补跑真实网站上的双平台同时刷与真人登录流程。
+
+## 49. 重新登录后的真实并发观察（2026-12-15）
+
+- 用户重新扫码后，16:37:57Z 学习通登录成功、16:38:14Z 雨课堂登录成功（真实账号，名称不记录）；学习通 course list/estimate 均可正常读取。
+- 真实双平台并发：学习通与雨课堂各一门课程的任务同时处于 running；雨课堂在本轮 22 秒内完成 1 个节点（待完成队列 35 → 34），学习通宿主窗口在另一个页面继续播放视频，互不关闭/打断。雨课堂测试任务在首节点完成后由脚本停止；学习通任务继续由用户操作。
+- 学习通真实现场触发了降速分支：一段 1299 秒视频在 x16 播完，日志出现“服务端没认可这次播放（isPassed=false），这个知识点会降到 2x 重刷”；随后任务被中断（“已中断，本节点不计入结果”），因此真实 2x 重刷完成未在本轮等到，2x 成功路径由第 48 节夹具覆盖。
+- 说明：本次真实并发由测试脚本启动的雨课堂任务与用户界面正在运行的学习通任务共同形成；测试脚本在设计上只停止自己启动的雨课堂任务，没有停止学习通任务。此后学习通任务由用户继续操作/停止。
+
+## 50. 刷课台改为 WebContentsView 内嵌 + 缩放 + 多课程进度同步（2026-12-15）
+
+### 宿主 BrowserWindow → WebContentsView
+
+- 旧方案：每个宿主是独立无边框 BrowserWindow，刷课时按屏幕坐标贴到 `.task__video-card` 上方。已确认的坑：① 屏幕坐标加 `window.screenX/screenY` 与窗口内容坐标混用会向左/上偏；② 只改窗口大小，页面仍按小视口重排，站点固定宽度下只显示左上角；③ 切平台时旧窗口有独立显示生命周期，收起有可见延迟。
+- 新方案：宿主改为 `WebContentsView`，正常挂在主窗口 `contentView`；**登录/人工验证**时同一个视图临时换挂到 1000×720 无边框 `BaseWindow`（只有一个 BaseWindow，不再有独立刷课 BrowserWindow）。
+- `cp:hostBounds` 的 rect 改为**主窗口内容区局部 CSS 像素**（不再加 screenX/Y）；`cp:hostInfo` 增加 `mode`、`attached`、`loginVisible` 便于诊断。
+- 缩放：以 1280 CSS px 宽为逻辑视口，`zoom = cardWidth / 1280`；卡片 CSS 固定 16:9（`width:min(100%,533.33px);max-height:300px`），逻辑视口刚好约 1280×720。`did-navigate` 后重套当前缩放（Chromium 按源站记忆 zoom，跨域跳转会丢）。
+- 同步时不再每次 `setVisible(false/true)` 抖动；挂在 main 且已可见时只更新 bounds/zoom，只有隐藏→显示才重新置顶。切平台 cleanup 调 `hostBounds(null)` 直接 `setVisible(false)`。
+- 关闭登录窗时把视图移回主窗口隐藏；登录超时/失败 catch 会发 `visible:false`，删除 BaseWindow。
+
+### 实测
+
+- 主窗口 1212×786、DPR=2；`.task__video-card` 的 `getBoundingClientRect()` 为 `{x:639,y:204.05,width:505,height:284.06}`，宿主视图 bounds 为 `{x:639,y:204,width:505,height:284}`，误差来自取整；
+- 内嵌雨课堂视频页（`/ai-workspace/.../video/...`）：guest `innerWidth=1280, innerHeight=719`，`devicePixelRatio=0.789`（2 × 0.3945）；屏幕截图 `D:\DSH\work\course-e2e\embed-video-shot2.png` 可见完整页面（左侧知识点 + 右侧视频播放器），不是左上角裁切；
+- 切平台：`hostBounds(null)` 后 hostInfo 143ms 内 `visible:false`；切回 69ms 内 `visible:true`；
+- 登录：`session.login('yuketang')` 期间 `mode=login, attached=login, bounds=0,0,1000,720, loginVisible=true`，登录成功后回 `hidden/attached=main`；学习通登录 3 秒超时后 BaseWindow 删除、`loginVisible=false`，无残留白窗；
+- 人工验证页（路由替换视频页为“请完成验证”）在切入 login 模式后继续等待用户、导航回正常页后任务自动继续并清除提示（`done 0→1`，27 秒）；
+- 雨课堂视频页仍在 zoom 状态下正常完成视频上报与页面内播放（不是只修了显示问题）。
+
+### 多课程进度文本
+
+- `TaskProgressEvent` 新增：`courseDone/courseTotal`、`coursePlanDone/coursePlanTotal`、`courseIndex/courseCount`。
+- task loop 每开始一门课先发 progress（不再等首个节点完成才切课程名）；`finishNode` 更新当前课程的 plan 计数和成功时新增认可的任务点数（学习通按非 already 的视频 + 文档数，雨课堂按成功 leaf +1）；自检补刷也接 `onNodeFinished` 更新当前课程文本。
+- 顶部标题 hint、底部 footer、本门课卡片全部使用当前课程字段，并保留「总进度」；多课程标签 `1/2`、`2/2` 同步变化。
+- 真实雨课堂多课程验证（第一门课程已 108/108 无待办，第二门课程有 29 个待办）：
+- 第一门：`1/2 · 第一门课程 · 本门课 108/108（100%）`；
+- 自动切到第二门：`2/2 · 第二门课程 · 本门课 78/108（72%） · 本课本次 0/29`，本门课卡片同样显示 `本门课 · 2/2 · 第二门课程 | 78/108 | 72% · 本课本次 0/29`，底部含总进度。
+
+### 倍速 UI（按平台区分）
+
+- RunPanel 仅 `platform==='chaoxing'` 渲染倍速下拉；雨课堂保持原样（无倍速选择）。
+- 学习通档位：自动最高、0.75x 保险、1x、1.5x 保险、2x、4x、8x、16x，外加设置里的自定义值。
+- 设置页学习通同步全部档位 + 自定义；自定义数字输入 0.5–16、步进 0.05；选自定义默认 12（避免和预设 16 撞值），选中的值实时写 `settings.rateMode`；设置页雨课堂新增一行明确“保持原心跳方式，不使用学习通的倍速选择”。
+- 实测：学习通 RunPanel 出现 8 个选项；雨课堂无 `.run__rate`；设置选择 1.5 后 `getSettings().rateMode=1.5`，切自定义后输入 6.25 生效，恢复 auto 成功。
+
+### 回归状态
+
+- `pnpm run typecheck`、`pnpm test`（13 项，新增 0.75x 初始倍速断言）、`pnpm build` 均通过。
+- 雨课堂真实：登录/超时窗口、内嵌缩放、切平台隐藏/恢复、人工验证、多课程文本、真实视频播放均通过。
+- 学习通本轮后续登录态再次失效（`passport2.chaoxing.com/login`），未能在新的内嵌方案下重跑真实学习通视频；其 runner 逻辑无改动，上一轮 13 项单测 + 第 48 节夹具（跳过/多视频/PPT/作业/16x→2x 重试/下一门 x16）仍适用。
+
+## 51. 刷课台内全屏、内嵌人工验证、任务栏图标（2026-12-15）
+
+### 刷课台内全屏
+
+- `TaskView` 新增 `fullscreen` / `onToggleFullscreen`，头部显示「全屏 / 退出全屏」按钮；`App` 用 `taskFullscreenByP` 按平台记忆手动开关，`taskFullscreenForActive` 只在刷课台可见时生效。
+- Sidebar 传入 `collapsed={settings.sidebarCollapsed || taskFullscreenForActive}`：只覆盖渲染，不写入用户设置；退出全屏后恢复原侧边栏设置。
+- `.task--fullscreen` 隐藏知识点左列、三张统计卡、日志，把 `.task__card` 变 flex 列、视频片 `flex:1 1 auto; aspect-ratio:16/9; max-width:100%; max-height:none; align-self:center`，视频片随窗口自动放大；退出后回到 533×300、505×284 等原尺寸。
+- 手动全屏实测：主窗口 1212×786 下视频片从 505×284 放大到 876×493（完整 16:9），guest viewport 始终为 1280×720（zoom = 片宽/1280）；宿主 bounds 与 DOM rect 误差 1px 以内；侧边栏 collapsed、列表 `display:none`；退出后全部恢复。
+- 人工验证自动全屏：`humanByP[activePlatform]` 变非空时自动设置 `taskFullscreenByP=true`（记录 `taskFsAutoRef` 以便区分）；`humanHint` 清空后自动退出。手动点开关会清掉自动标记，优先尊重用户。
+
+### 人工验证优先留在刷课台
+
+- `BrowserSession.OpenOptions` / `AcquireOptions` 新增 `embedded?: boolean`；`connectElectronHost` 的 `ensure` 消息、`setVisible` 消息都带 `embedded`。
+- 任务中两处人工验证获取改为 `pool.acquire(..., { visible: true, headless: false, embedded: true, account })`。
+- 主进程 `canEmbedHuman(platform)` 条件：主窗口存在、可见、未最小化，且当前 `cp:activePlatform === platform`。满足时 `showEmbeddedHuman()` 把视图挂回主窗口并 `win.focus()`，由 TaskView 全屏展示验证页面；否则走原来的 1000×720 BaseWindow（登录、切到别的平台、最小化/隐藏时仍是这个回退）。
+- 渲染层每次 `activePlatform` 变化通过新 `preload.setActivePlatform` → `ipcMain.on('cp:activePlatform')` 通知主进程；`TaskView` 不再在 humanHint 时停止 hostBounds，因此内嵌人工验证时能拿到全屏视频片矩形。
+- 实测强制验证页：`HUMAN_UI` 时 `host={mode:embed, attached:main, visible:true}`，TaskView `task--fullscreen=1`、sidebar collapsed=1，视频片约 776×436；把验证页导航回首页后节点成功（done 0→1），自动 `fullscreen=0, sidebar=0`。
+
+### 任务栏图标（根因在 v1.0.5 查明并修复）
+
+- 打包 exe 图标和窗口 icon 都正确（`ExtractAssociatedIcon` / `WM_GETICON` 查到小肥鱼）；但 Windows UI Automation 读出的任务栏按钮是 `Electron - 1 个运行窗口`、AppID `com.xiaofeiyu.shuake`。
+- 根因：`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Electron.lnk` 指向开发 electron.exe（创建于开发期），却和本应用共用一个 AppID；Windows 按 AppUserModelID 分组时优先使用该快捷方式的图标/显示名。
+- 处理：删除这个 Electron 快捷方式（备份在 `D:\DSH\work\course-e2e\Electron.lnk.bak`），重启后任务栏按钮显示 `XiaoFeiYu - 1 个运行窗口` 和小肥鱼图标（实机截图确认）。
+- `applyTaskbarIdentity(win)` 现在开发态只调用 `setIcon`，**不调用 `setAppDetails`**，避免再次写入指向 electron.exe 的快捷方式；打包版才绑定 appId/relaunchCommand。登录 BaseWindow 另外传 `icon: windowIconPath()` 并显式 `setSkipTaskbar(true)`。
+
+### 用户自用目录同步
+
+- v1.0.4 已按 `robocopy /MIR` 同步到 `D:\Program Files\XiaoFeiYu`（该目录不是单文件便携壳，而是旧的解包版 exe + resources/locales；`resources/app/package.json` 与 exe SHA256 都与 `win-unpacked` 一致）。以后每次发版照此执行：先停掉正在运行的实例，再镜像覆盖。
+- 打包版从 `D:\Program Files\XiaoFeiYu` 启动后，主日志两次出现 `setAppDetails ok: ...resources\build\icon.ico`，`app.info.version=1.0.4`；当时任务栏仍显示 Electron 图标，根因与最终修复见第 51 节。
+
+## 52. v1.0.5：滚动裁剪、中途完成即跳过、发布准备（2026-12-15）
+
+### 日志滚动时 host view 浮层
+
+- 原因：`.task` 是滚动容器，但 WebContentsView 是主窗口子视图，不受 DOM `overflow` 裁剪；日志展开并向下滚动后视频片滚出视口，视图还停在旧矩形/负坐标，于是浮在日志和顶部区域上。
+- `TaskView` 的 hostBounds 同步增加完整可见性判断：视频片必须完整位于 `.task` 滚动视口和主窗口内才发送矩形；否则发送 `rect:null` 收起视图。滚动事件与 250ms 轮询都会触发。
+- 实测：强制把 `.task` 滚到视频片完全离开视口（cardTop 为负）后 `hostInfo.visible=false / mode=hidden`；滚回顶部后恢复 `mode=embed` 和原矩形。
+- 全屏模式下 `.task--fullscreen` 不滚动；人工验证时内嵌视图仍按全屏视频片矩形显示，处理完自动缩回。
+
+### 学习通中途完成即跳过
+
+- 学习通 `playVideo` 新增 `taskDone?: () => Promise<boolean>` 回调，每 4 秒查询一次；`doNode` 以 `fetchNodeStatus` 当前 cards 的 `isPassed` 作为“当前 video 任务点已完成”的依据。
+- 认可后暂停当前视频，返回 `reason='mid-complete'`；不再等 2.5s 收尾，也不再等 4s 视频间隔（改为 0.5s），直接处理下一个视频/知识点。`cards` 复核仍会执行，失败时按原逻辑降速重刷。
+- 查询 4 秒超时或出错时返回 false，继续正常播放；不影响原有收尾判定。
+- 夹具回归（`D:\DSH\work\course-e2e\cx-mid-e2e.cjs`）：30 秒视频，视频页加载 6 秒后服务端认可；日志出现「该视频任务点已被认可，提前结束播放（已看 0m04s）」，随后节点 888 与下一节点 777 均完成。原 5 节点夹具仍可回归。
+
+### 发布准备
+
+- 清理文档中的姓名、学校名、真实课程名与真实账号；源码里的学校名硬编码改为通用「大学/学院」前缀清洗。
+- README / CHANGELOG / 架构 / 开发笔记同步到 v1.0.5；GitHub 截图使用脱敏示例数据。
+- 注意：旧提交 `d61774c` 与 `2b14cd3` 已包含姓名/学校字符串，且本地 `origin/main` 已在 `d6bd2fc`；工作区修改不能清除这些历史提交，需要单独决定是否重写历史并强推。
+
+## 53. v1.0.6：弹窗遮挡、学习通登录态、隐藏关闭（2026-12-15）
+
+### 弹窗被视频片遮挡
+
+- 复现：任务运行中在刷课台触发关闭确认框，视频片（WebContentsView）盖住了确认框文字。
+- 原因：WebContentsView 是主窗口原生子视图，渲染层的 `.modal` 即使 z-index 再高也在它下面。
+- 修复：渲染层 `MutationObserver` 监听 `.modal` 出现/消失，经 `preload.setHostsSuppressed` → `cp:setHostsSuppressed` 通知主进程；主进程在抑制期间隐藏 `mode='embed'` 的视图，并忽略非空 `hostBounds`。`askCloseViaRenderer` 在发 `closeAsk` 前也立即抑制一次避免首帧重叠。
+- 实测（开发版）：任务运行中通过 WM_CLOSE 打开确认框，`MODAL_COUNT=1` 时 `hostInfo` 的雨课堂视图 `visible=false`；点取消后 `modal=0`、`hostInfo.visible=true`、矩形恢复 `639,204 505×284`。
+
+### 学习通重启后要重新登录
+
+- 查 Cookie SQLite：`Partitions/chaoxing-default/Network/Cookies` 重启后只剩 `fid`、`xxtenc` 两个持久 Cookie；雨课堂则有 `sessionid`/`csrftoken` 两个持久 Cookie。说明学习通关键登录 Cookie 是 session cookie，`flushStorageData()` 管不到。
+- 主进程 `watchSessionCookies(key)` 在宿主分区创建时监听 `cookies.on('changed')`：发现 `session=true` 的 Cookie 就用相同 name/value/domain/path 调用 `cookies.set({ expirationDate: 30 天后 })`，把它转为持久 Cookie；退出前 `persistSessionCookiesForKey` 再兜底一次，并调用 `cookies.flushStore()`。
+- 实测日志在任务启动后出现 `persisted session cookies: yuketang-default (3)` / `(8)` / `(1)`，Cookie 数据库里新增了持久 Cookie（如 hcaptcha 的 `__cf_bm`）。学习通旧会话 Cookie 已在此前丢失，需要本次升级后再登录一次才生效；之后登录期间会被同样转换。
+
+### 隐藏/最小化时从任务栏关闭
+
+- 中间版本曾把 `!win.isVisible() || win.isMinimized()` 做成直接退出；用户明确要求这种情况下应成为焦点并弹出关闭方式选择，最终行为：`closeAction === 'ask'` 时在 `close` 事件里先 `restore` / `show` / `focus`，再走 `askCloseViaRenderer()`；`quit` / `tray` 仍按设置执行。
+- 实测（开发版，最小化后 WM_CLOSE）：`GetForegroundWindow()` 等于应用主窗口句柄，`IsIconic=false`、窗口可见，页面 `.modal` 数量为 1，内容为「要退出还是隐藏到托盘？」。窗口恢复并成为前台后，关闭框正常显示。
+
+### 其它
+
+- 版本升至 v1.0.6；软件内关于页、README、CHANGELOG、架构文档同步。README 新增登录态持久化、弹窗/关闭行为说明与 FAQ。
+- 旧提交历史仍含姓名/学校；上传前仍需决定是否重写历史。

@@ -1,16 +1,16 @@
 import fs from 'node:fs';
-import type { AppInfo, Catalog, PlatformId, PlatformState } from '@cp/shared';
+import type { AppInfo, Catalog, PlatformId, PlatformState, UpdateAsset, UpdateInfo } from '@cp/shared';
 import { EV, PLATFORMS } from '@cp/shared';
-import { locateBrowser } from './browser/locate';
 import { ADAPTERS } from './registry';
 import { CoreError } from './errors';
 import { info, warn } from './log';
-import path from 'node:path';
-import { DATA_ROOT, catalogFile, legacyCatalogFile, ensureDirs, profileDir } from './paths';
+import { DATA_ROOT, catalogFile, legacyCatalogFile, ensureDirs } from './paths';
 import * as pool from './sessionPool';
 import * as authStore from './authStore';
 import { isTaskBusy } from './task';
 import type { BrowserSession } from './browser/session';
+import { callHost, logHostFailure } from './hostBridge';
+import { enqueueOp, bumpEpoch, epochOf, opKey, queueIdle } from './platformOps';
 
 // 事件总线挪到 events.ts，这里保留同名导出，老调用方不用改
 import { emit } from './events';
@@ -21,7 +21,7 @@ export {
 } from './task';
 export type { StartOptions, EstimateCourse } from './task';
 
-export const VERSION = '1.0.0';
+export const VERSION = process.env.CP_APP_VERSION || '1.0.6';
 
 const catalogs = new Map<string, Catalog>();
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
@@ -52,7 +52,12 @@ export async function openVisible(platform: string, url?: string): Promise<boole
 }
 
 export async function closePlatform(platform: string): Promise<boolean> {
-  await pool.release(ensurePlatform(platform));
+  const id = ensurePlatform(platform);
+  const account = authStore.activeAccount(id);
+  const opK = opKey(id, account);
+  bumpEpoch(opK);
+  await queueIdle(opK);
+  await pool.release(id, account);
   emit(EV.browserState, { platform, running: false });
   return true;
 }
@@ -92,7 +97,16 @@ const cacheKey = (platform: PlatformId, account: string) => platform + '::' + ac
 export async function listCatalog(platform: string, opts: { keepOpen?: boolean; visible?: boolean; account?: string } = {}): Promise<Catalog> {
   const id = ensurePlatform(platform);
   if (isTaskBusy(id)) throw new CoreError('BUSY', '这个平台正在刷课，先停止再刷新课表');
+  // 登录中：内置引擎只有一个宿主页面，这时候去拉课表会把扫码页顶掉
+  if (loginInFlight.has(id)) {
+    const cached = getCachedCatalog(id, opts.account || authStore.activeAccount(id));
+    if (cached) return cached;
+    throw new CoreError('BUSY', '正在登录，稍等几秒再刷新课表', '等扫码完成后再点刷新');
+  }
   const account = opts.account || authStore.activeAccount(id);
+  const opK = opKey(id, account);
+  bumpEpoch(opK);
+  return enqueueOp(opK, async () => {
   const adapter = ADAPTERS[id];
   // 读课表不需要窗口：headless 才不会闪任务栏
   const session = await pool.acquire(id, { visible: !!opts.visible, headless: !opts.visible, account });
@@ -135,6 +149,7 @@ export async function listCatalog(platform: string, opts: { keepOpen?: boolean; 
       emit(EV.browserState, { platform: id, running: false });
     }
   }
+  });
 }
 
 export function getCachedCatalog(platform: string, account?: string): Catalog | null {
@@ -145,8 +160,35 @@ export function getCachedCatalog(platform: string, account?: string): Catalog | 
 
 /* ---------------- 登录 ---------------- */
 
+/** 正在登录的平台：这段时间内其它操作不能去导航同一个页面（内置引擎只有一个宿主页） */
+const loginInFlight = new Set<PlatformId>();
+
+export function isLoggingIn(platform: string): boolean {
+  return loginInFlight.has(platform as PlatformId);
+}
+
 export async function login(platform: string, opts: { timeoutMs?: number; account?: string } = {}): Promise<{ loggedIn: boolean; account?: string; accountId?: string }> {
   const id = ensurePlatform(platform);
+  const accountId = opts.account || (authStore.isLoggedIn(id) ? authStore.activeAccount(id) : 'default');
+  const opK = opKey(id, accountId);
+  loginInFlight.add(id);
+  bumpEpoch(opK);
+  try {
+    return await enqueueOp(opK, () => loginInner(id, opts));
+  } catch (e) {
+    // 任何登录异常都要把可见宿主窗口藏起来，别留下关不掉的空白窗口
+    await pool.release(id, accountId).catch(() => { });
+    try {
+      process.stdout.write(JSON.stringify({ type: 'host', id: Math.floor(Math.random() * 1e6), action: 'visible', platform: id, account: accountId, visible: false }) + '\n');
+    } catch { /* ignore */ }
+    emit(EV.browserState, { platform: id, running: false });
+    throw e;
+  } finally {
+    loginInFlight.delete(id);
+  }
+}
+
+async function loginInner(id: PlatformId, opts: { timeoutMs?: number; account?: string }): Promise<{ loggedIn: boolean; account?: string; accountId?: string }> {
   // 只挡同平台：学习通在刷课的时候，雨课堂照样可以登录
   if (isTaskBusy(id)) throw new CoreError('BUSY', '这个平台正在刷课，先停止再登录');
   const adapter = ADAPTERS[id];
@@ -163,7 +205,7 @@ export async function login(platform: string, opts: { timeoutMs?: number; accoun
   while (Date.now() < deadline) {
     await sleep(2500);
     if (adapter.isLoginUrl(page.url())) continue;
-    const state = await adapter.auth(session, { navigate: false }).catch(() => ({ loggedIn: false } as any));
+    const state = await adapter.auth(session, { navigate: false, page }).catch(() => ({ loggedIn: false } as any));
     if (state.loggedIn) {
       info('login', id + ' 检测到登录，正在复核…');
       // 多等一会再关，确保 cookie 落盘
@@ -171,7 +213,7 @@ export async function login(platform: string, opts: { timeoutMs?: number; accoun
       await pool.release(id, accountId);
       emit(EV.browserState, { platform: id, running: false });
 
-      // 关掉可见窗口后，用 headless 重新打开同一个 profile 复核一遍：
+      // 关掉可见窗口后，用同一个 partition 重新打开复核一遍：
       // 这一步能挡住"看起来登上了、其实 cookie 没写进磁盘"的情况。
       let verified: { loggedIn: boolean; account?: string } = { loggedIn: false };
       for (let attempt = 0; attempt < 3 && !verified.loggedIn; attempt++) {
@@ -207,20 +249,28 @@ export async function login(platform: string, opts: { timeoutMs?: number; accoun
 const REPO_OWNER = 'Fuldili';
 const REPO_NAME = 'xiaofeiyu-shuake';
 
-export interface UpdateInfo {
-  current: string;
-  latest: string;
-  hasUpdate: boolean;
-  url: string;
-  notes: string;
-}
-
 /** 读 GitHub 最新 release，和本地版本比一下 */
 export async function checkUpdate(): Promise<UpdateInfo> {
-  const url = 'https://api.github.com/repos/' + REPO_OWNER + '/' + REPO_NAME + '/releases/latest';
-  const res = await fetch(url, { headers: { 'user-agent': 'xiaofeiyu', accept: 'application/vnd.github+json' } });
+  const url = process.env.CP_UPDATE_API || ('https://api.github.com/repos/' + REPO_OWNER + '/' + REPO_NAME + '/releases/latest');
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 12000);
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      headers: { 'user-agent': 'xiaofeiyu', accept: 'application/vnd.github+json' },
+      signal: ac.signal,
+    });
+  } catch {
+    clearTimeout(timer);
+    throw new CoreError('INTERNAL', '连不上 GitHub（12 秒超时）', '国内网络通常访问不了 api.github.com，开代理再试，或直接去 Releases 页手动下载');
+  }
+  clearTimeout(timer);
   if (!res.ok) {
-    throw new CoreError('INTERNAL', '检查更新失败（HTTP ' + res.status + '）', '网络不通或被限流，稍后再试');
+    // 403 多半是共享 IP 撞了接口限流，或者被网络中间层挡了
+    const hint = res.status === 403
+      ? 'GitHub 接口限流或被网络拦截（403），直接用浏览器打开 Releases 页下载即可'
+      : '如果一直失败，直接去 Releases 页手动下载新版本';
+    throw new CoreError('INTERNAL', '检查更新失败（HTTP ' + res.status + '）', hint);
   }
   const j: any = await res.json();
   const latest = String(j.tag_name || '').replace(/^v/i, '');
@@ -232,33 +282,29 @@ export async function checkUpdate(): Promise<UpdateInfo> {
     }
     return 0;
   };
+  const assets: UpdateAsset[] = (Array.isArray(j.assets) ? j.assets : [])
+    .filter((a: any) => a && typeof a.browser_download_url === 'string' && /\.(exe|zip)$/i.test(String(a.name || '')))
+    .map((a: any) => ({
+      name: String(a.name || ''), size: Number(a.size) || 0, url: String(a.browser_download_url),
+      digest: typeof a.digest === 'string' ? a.digest : undefined,
+    }));
+  const score = (name: string) => {
+    let s = 0;
+    if (/\.exe$/i.test(name)) s += 100;
+    if (/xiaofeiyu/i.test(name)) s += 20;
+    if (/win|x64|portable/i.test(name)) s += 10;
+    return s;
+  };
+  assets.sort((a, b) => score(b.name) - score(a.name));
   return {
     current: VERSION,
     latest: latest || VERSION,
     hasUpdate: !!latest && cmp(latest, VERSION) > 0,
     url: String(j.html_url || 'https://github.com/' + REPO_OWNER + '/' + REPO_NAME + '/releases'),
-    notes: String(j.body || '').slice(0, 800),
+    notes: String(j.body || '').slice(0, 2000),
+    assets,
+    asset: assets[0] || null,
   };
-}
-
-/* ---------------- 登录态迁移（系统浏览器 → 内置浏览器） ---------------- */
-
-/**
- * 用系统 Chrome 的 profile 起一次无窗口会话，把 Cookie 读出来。
- * 内置浏览器是独立 partition，靠这份 Cookie 就能免扫码。
- */
-export async function exportCookies(platform: string): Promise<{ platform: string; account: string; cookies: any[] }> {
-  const id = ensurePlatform(platform);
-  const account = authStore.activeAccount(id);
-  // 必须读系统 Chrome 的 profile，不能走内置引擎
-  const session = await pool.acquire(id, { headless: true, account, forceChrome: true });
-  try {
-    const cookies = await session.ctx.cookies();
-    info('auth', id + ' 导出 Cookie ' + cookies.length + ' 条');
-    return { platform: id, account, cookies };
-  } finally {
-    await pool.release(id, account).catch(() => { });
-  }
 }
 
 /* ---------------- 章节 / 知识点列表 ---------------- */
@@ -267,6 +313,7 @@ export async function exportCookies(platform: string): Promise<{ platform: strin
 export async function listChapters(platform: string, opts: { courseId?: string } = {}): Promise<Array<{ key: string; title: string; done: boolean }>> {
   const id = ensurePlatform(platform);
   const account = authStore.activeAccount(id);
+  return enqueueOp(opKey(id, account), async () => {
   const session = await pool.acquire(id, { headless: true, account });
   try {
     if (id === 'chaoxing') {
@@ -278,7 +325,7 @@ export async function listChapters(platform: string, opts: { courseId?: string }
       const html = await fetchChapterHtml(page, {
         courseid: String(course.ref.courseid), clazzid: String(course.ref.clazzid), cpi: String(course.ref.cpi), name: course.name,
       }, String(course.ref.cpi), () => { });
-      await page.close().catch(() => { });
+      await session.releasePage(page);
       return parseNodes(html).map(n => ({ key: n.knowledgeId, title: n.title || n.knowledgeId, done: !!n.done }));
     }
     const { fetchChapter } = await import('./adapters/yuketang/runner');
@@ -290,6 +337,7 @@ export async function listChapters(platform: string, opts: { courseId?: string }
   } finally {
     await pool.release(id, account).catch(() => { });
   }
+  });
 }
 
 /* ---------------- 课表进度同步 ---------------- */
@@ -304,6 +352,9 @@ export async function syncProgress(platform: string, opts: { limit?: number; cou
   const account = authStore.activeAccount(id);
   const cat = catalogs.get(cacheKey(id, account)) || readCache(id, account);
   if (!cat) return { scanned: 0, updated: 0 };
+  const opK = opKey(id, account);
+  const myEpoch = epochOf(opK);
+  return enqueueOp(opK, async () => {
 
   const limit = opts.limit && opts.limit > 0 ? opts.limit : 12;
   const targets = opts.courseIds && opts.courseIds.length
@@ -316,7 +367,7 @@ export async function syncProgress(platform: string, opts: { limit?: number; cou
   let page: import('playwright-core').Page | null = null;
   try {
     for (const course of targets) {
-      if (scanned >= limit || isTaskBusy(id)) break;
+      if (scanned >= limit || isTaskBusy(id) || epochOf(opK) !== myEpoch) break;
       scanned++;
       try {
         let prog: { done: number; total: number } | null = null;
@@ -349,27 +400,28 @@ export async function syncProgress(platform: string, opts: { limit?: number; cou
     if (updated) writeCache(id, cat, account);
     info('catalog', id + '/' + account + ' 进度同步：扫描 ' + scanned + ' 门，更新 ' + updated + ' 门');
   } finally {
-    if (page) await page.close().catch(() => { });
+    if (page) await session.releasePage(page);
     await pool.release(id, account).catch(() => { });
   }
   return { scanned, updated };
+  });
 }
 
 /* ---------------- 退出登录 / 切换账号 ---------------- */
 
-/**
- * 只清登录态，不删整个 profile：删掉 Cookies 文件 + auth.json，
- * 缓存（Local Storage 之外的东西）还能让下次登录快一点。
- */
+/** 退出账号：清掉这个账号的内置浏览器 partition（Cookie / LocalStorage / 缓存），再删账号记录。 */
 export async function logout(platform: string, accountId?: string): Promise<boolean> {
   const id = ensurePlatform(platform);
   const acc = accountId || authStore.activeAccount(id);
+  const opK = opKey(id, acc);
+  bumpEpoch(opK);
+  await queueIdle(opK);
   await pool.release(id, acc).catch(() => { });
-
-  const dir = profileDir(id, acc);
-  const cookies = path.join(dir, 'Default', 'Network', 'Cookies');
-  for (const f of [cookies, cookies + '-journal', path.join(dir, 'Default', 'Cookies')]) {
-    try { fs.rmSync(f, { force: true }); } catch { /* 不存在就算了 */ }
+  try {
+    await callHost('clearPartition', { platform: id, account: acc, scope: 'all' });
+  } catch (e) {
+    logHostFailure('clearPartition', e);
+    throw new CoreError('INTERNAL', '清理内置浏览器登录态失败', '关掉软件重试；Cookie 还留在本机，账号记录没有删除');
   }
 
   authStore.markLoggedOut(id, acc);
@@ -387,31 +439,28 @@ export async function logout(platform: string, accountId?: string): Promise<bool
 export async function clearCache(platform: string): Promise<boolean> {
   const id = ensurePlatform(platform);
   const acc = authStore.activeAccount(id);
+  const opK = opKey(id, acc);
+  bumpEpoch(opK);
+  await queueIdle(opK);
   await pool.release(id, acc).catch(() => { });
-  const dir = profileDir(id, acc);
-  const subs = [
-    'Default/Cache', 'Default/Code Cache', 'Default/GPUCache', 'Default/ShaderCache',
-    'Default/DawnGraphiteCache', 'Default/DawnWebGPUCache', 'Default/Service Worker/CacheStorage',
-    'GrShaderCache', 'ShaderCache', 'GPUCache',
-  ];
-  let removed = 0;
-  for (const sub of subs) {
-    try {
-      const p = path.join(dir, sub);
-      if (fs.existsSync(p)) { fs.rmSync(p, { recursive: true, force: true }); removed++; }
-    } catch { /* 文件被占用就跳过 */ }
-  }
-  info('cache', id + ' 清理了 ' + removed + ' 个缓存目录');
+  await callHost('clearPartition', { platform: id, account: acc, scope: 'cache' }).catch(e => logHostFailure('clearCache', e));
+  info('cache', id + ' 已清理内置浏览器缓存');
   return true;
 }
 
-/** 切换当前账号：只改 active，不动 profile */
+/** 切换当前账号：只改 active 指向，不动其它账号的登录态 */
 export async function switchAccount(platform: string, accountId: string): Promise<{ ok: boolean; account?: string; activeAccount?: string }> {
   const id = ensurePlatform(platform);
   if (isTaskBusy(id)) throw new CoreError('BUSY', '这个平台正在刷课，先停止再切换账号');
+  const accounts = authStore.listAccounts(id).map(a => a.id);
+  for (const acc of new Set([...accounts, accountId, authStore.activeAccount(id)])) {
+    const opK = opKey(id, acc);
+    bumpEpoch(opK);
+    await queueIdle(opK);
+  }
   const ok = authStore.switchAccount(id, accountId);
   if (!ok) throw new CoreError('NOT_FOUND', '没有这个账号: ' + accountId);
-  // 关掉旧会话，避免两个账号的浏览器同时开着抢 profile
+  // 关掉旧会话，当前只保留一个活动账号的会话
   for (const acc of authStore.listAccounts(id).map(a => a.id)) {
     if (acc !== accountId) await pool.release(id, acc).catch(() => { });
   }
@@ -444,12 +493,10 @@ export async function getStates(): Promise<PlatformState[]> {
 }
 
 export async function getInfo(): Promise<AppInfo> {
-  const browser = locateBrowser();
   return {
     version: VERSION,
     node: process.version,
     dataDir: DATA_ROOT,
-    browser: browser || null,
     platforms: PLATFORMS.map(p => p.id),
   };
 }

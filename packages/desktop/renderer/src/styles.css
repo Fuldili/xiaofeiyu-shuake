@@ -258,7 +258,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 
 .header__title { display: flex; align-items: center; gap: 9px; font-size: 14px; font-weight: 600; }
 .header__dot { width: 8px; height: 8px; border-radius: 50%; }
-.header__hint { font-size: 11px; font-weight: 400; color: var(--text-faint); margin-left: 4px; }
+.header__hint { font-size: 11px; font-weight: 400; color: var(--text-faint); margin-left: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 68vw; }
 .header__actions { display: flex; gap: 8px; }
 
 .btn {
@@ -410,6 +410,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .run__ok { color: var(--ok); }
 .run__err { color: var(--err); }
 .run__actions { display: flex; gap: 8px; flex: 0 0 auto; }
+.run__rate { width: 132px; }
 
 .run__progress { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-size: 12px; color: var(--text-dim); }
 .bar--lg { height: 6px; flex: 0 0 240px; }
@@ -598,6 +599,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 }
 
 .task__label { font-size: 11px; letter-spacing: 1px; color: var(--text-faint); margin-bottom: 6px; }
+.task__label--course { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .task__node {
   font-size: 20px;
@@ -760,6 +762,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
   border: 1px solid rgba(255, 255, 255, .08);
   background: #0a0f16;
   aspect-ratio: 16 / 9;
+  /* 限高后必须同时限宽，否则 aspect-ratio 会被 width:auto 打破，内嵌页面比例也会失真 */
+  width: min(100%, 533.33px);
   max-height: 300px;
   margin-bottom: 14px;
 }
@@ -806,3 +810,50 @@ button { font: inherit; color: inherit; cursor: pointer; }
   background: var(--accent);
   transition: width .35s linear;
 }
+
+/* ---------------- 刷课台内全屏（侧边栏同时由 App 收起） ---------------- */
+.task--fullscreen { overflow: hidden; gap: 10px; padding-bottom: 0; }
+.task--fullscreen .task__grid { grid-template-columns: 1fr; flex: 1 1 auto; min-height: 0; align-items: stretch; }
+.task--fullscreen .task__list,
+.task--fullscreen .task__cards,
+.task--fullscreen .task__logs { display: none; }
+.task--fullscreen .task__main { flex: 1 1 auto; min-height: 0; height: 100%; }
+.task--fullscreen .task__card { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 12px 18px; }
+.task--fullscreen .task__card-head { flex: 0 0 auto; }
+.task--fullscreen .task__node { flex: 0 0 auto; font-size: 16px; text-align: center; margin-bottom: 8px; }
+.task--fullscreen .task__video-card {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: auto;
+  max-width: 100%;
+  max-height: none;
+  aspect-ratio: 16 / 9;
+  align-self: center;
+  margin: 0 auto 8px;
+}
+.task--fullscreen .task__meta { flex: 0 0 auto; margin-bottom: 6px; }
+.task--fullscreen .task__bar { flex: 0 0 auto; }
+.task__fullscreen-hint {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  text-align: center;
+  font-size: 14px;
+  color: #d8e2ef;
+  background: rgba(10, 15, 22, .72);
+  pointer-events: none;
+}
+
+/* 文本页：允许选中复制；链接可点 */
+.text-page, .text-page * { user-select: text; -webkit-user-select: text; }
+.link {
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+  word-break: break-all;
+}
+.link:hover { opacity: .85; }

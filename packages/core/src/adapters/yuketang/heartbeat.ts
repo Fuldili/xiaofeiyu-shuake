@@ -1,6 +1,6 @@
 /**
  * 雨课堂心跳：模板提取 → 批量构造 → 发送。
- * 全部结论来自 yuketang/src/blast.mjs 的实测（某课程 108/108）。
+ * 全部结论来自 yuketang/src/blast.mjs 的实测（一门课程 108/108）。
  */
 import type { Page } from 'playwright-core';
 

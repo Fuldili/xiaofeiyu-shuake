@@ -7,7 +7,7 @@
 
   <img alt="license" src="https://img.shields.io/badge/license-MIT-263146?style=flat-square">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20x64-4b6fff?style=flat-square">
-  <img alt="version" src="https://img.shields.io/badge/version-1.0.0-2f6f4f?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.6-2f6f4f?style=flat-square">
   <img alt="browser" src="https://img.shields.io/badge/browser-built--in%20(no%20Chrome)-f0a441?style=flat-square">
   <img alt="chaoxing" src="https://img.shields.io/badge/学习通-chaoxing-7da1de?style=flat-square">
   <img alt="yuketang" src="https://img.shields.io/badge/雨课堂-yuketang-7da1de?style=flat-square">
@@ -36,9 +36,9 @@
 
 <div align="center">
 
-### ⬇️ [**下载最新版（Windows 免安装 exe）**](https://github.com/Fuldili/xiaofeiyu-shuake/releases/latest)
+### ⬇️ [**下载最新版（Windows 免安装包）**](https://github.com/Fuldili/xiaofeiyu-shuake/releases/latest)
 
-双击即用，不写注册表，卸载 = 删掉 exe
+解压后双击 exe 即用；不写注册表，卸载 = 删掉程序
 
 </div>
 
@@ -62,7 +62,7 @@
 
 ## 快速开始
 
-1. 下载 `XiaoFeiYu-1.0.0.exe`，双击运行
+1. 下载 `XiaoFeiYu-1.0.6.exe`（或压缩包解压后的 exe），双击运行
 2. 侧边栏选「学习通」或「雨课堂」，点「登录」，在弹出的窗口里扫码
 3. 点「刷新课表」，勾选要刷的课，底部会显示预计时长
 4. 点「开始刷课」，界面切成刷课台，实时显示在刷什么
@@ -74,18 +74,22 @@
 
 - **只刷视频，不刷题**：测验、作业、考试不碰，遇到直接跳过
 - **双平台同时刷**：学习通和雨课堂各跑各的，互不影响
-- **倍速阶梯**：最高 16x，服务端不认就自动降到 2x，再不行降到 1x
+- **倍速阶梯**：学习通最高 16x，服务端不认就自动降到 2x，再不行降到 1x；可选 0.75x / 1.5x 低速保险档。雨课堂按原心跳方式，不使用倍速档位
 - **每门课独立降速**：A 课被压到 2x，B 课仍从最高速开始
+- **中途完成即跳过**：降速重刷时每 4 秒回查当前视频任务点；如果上次高倍速累计的观看时长已经达标，立刻结束当前视频并进入下一个任务点，不再从头等播完
 - **收尾自检**：一轮跑完重新核对任务点，把漏掉的视频补刷一遍
 - **内置浏览器**：自带 Chromium，不用装 Chrome，不怕系统浏览器更新
-- **登录态迁移**：内置浏览器和系统 Chrome 之间一键搬 Cookie，不用重新扫码
-- **异常自动处理**：遇到验证码 / 网络异常自动切可见窗口提示你，处理完继续
-- **刷课台实时画面**：直接看到浏览器在干什么，不用猜
+- **异常自动处理**：遇到验证码 / 网络异常自动切全屏或可见验证窗口提示你，处理完继续
+- **刷课台实时画面**：内置浏览器以 WebContentsView 真正嵌在视频片内，按 1280×720 桌面视口等比例缩放，不再靠独立悬浮窗或定时截图
+- **刷课台内全屏**：视频片可一键在刷课台内全屏，侧边栏同步收起；需要人工验证时自动全屏（主窗口可见时直接在刷课台里操作），完成后自动恢复原布局
+- **登录态持久化**：学习通、雨课堂的登录 Cookie 按账号保存在本机，退出重开后默认保持；只有平台会话过期才需要重新扫码
+- **弹窗 / 关闭行为**：账号、退出确认等弹窗出现时自动收起视频片；隐藏到托盘或最小化时从任务栏关闭窗口会先恢复并聚焦主窗口，再弹出关闭方式选择框
+- **受控更新**：手动检查（或开启启动检查），发现新版先弹窗询问；确认后才下载、校验 SHA256、备份替换并重启
 - **外观可调**：侧边栏、圆角、配色、字号、鲸鱼尾巴，拖一下就生效
 
 ## 倍速与自检
 
-设置里的速度只是**最高速度**，实际能不能用由服务端决定：
+设置里的速度只是**最高速度**，实际能不能用由服务端决定。**仅学习通**会在开始刷课按钮左侧显示同一个倍速下拉（自动 / 0.75x / 1x / 1.5x / 2x / 4x / 8x / 16x），设置页也同步提供除自定义外的全部档位；改哪边都会一起生效，且只影响下一轮任务的初始速度。雨课堂没有真实播放，仍按原心跳方式，设置页也会明确标注不参与倍速选择：
 
 ```
 16x 播完 → 回查服务端 isPassed
@@ -105,11 +109,12 @@
 
 ## 内置浏览器
 
-默认用软件自带的 Chromium 跑：
+登录、刷新课表和刷课都使用软件自带的 Chromium（Electron WebContentsView）：
 
-- 不用装 Chrome / Edge，换台电脑也能直接用
-- 和系统浏览器的登录态互不相通，可以一键迁移
-- 想用系统浏览器：设置 → 浏览器引擎 → 系统 Chrome / Edge
+- 不用装 Chrome / Edge，换台电脑也能直接用；设置里不再有系统浏览器或代理选项
+- 每个账号使用独立分区（partition），互不串登录态；多账号/多平台同时登录各用各的独立 WebContentsView
+- 登录时临时挂到一个 1000×720 的可聚焦窗口；刷课时把同一个 WebContentsView 挂回主窗口的视频片位置，按 1280×720 逻辑视口等比例缩放；任务中需要人工验证时优先留在刷课台内全屏显示，主窗口最小化或切走后回退到独立窗口；隐藏视频片、终止任务、切平台或隐藏主窗口时立即收起
+- 登录态、课表缓存和设置只在本机 `%APPDATA%\xiaofeiyu`
 
 ## 界面
 
@@ -120,15 +125,28 @@
 | 刷课台 | 左边知识点清单、右边当前任务点 + 视频片 + 进度、底部暂停/终止 |
 | 日志 | 只看告警/错误、复制全部，手动上滚时暂停自动滚动 |
 
+### 界面预览
+
+> 以下截图的账号、课程名称与学校信息已替换为示例数据。
+
+<div align="center">
+  <img src="docs/images/screenshot-task.png" alt="刷课台：知识点、内嵌视频片与进度" width="900">
+</div>
+
+<div align="center">
+  <img src="docs/images/screenshot-courses.png" alt="学习通选课页" width="440">
+  <img src="docs/images/screenshot-settings.png" alt="设置页" width="440">
+</div>
+
 ## 数据与隐私
 
 ```
 %APPDATA%\xiaofeiyu\
-├─ profiles\<平台>\<账号>\    系统浏览器的用户目录（登录态）
 ├─ Partitions\<平台>-<账号>\   内置浏览器的存储（登录态）
 ├─ catalog\                    课表缓存
 ├─ logs\                       运行日志（8MB 轮转，保留 7 天）
-├─ theme.json                  外观参数
+├─ runtime\auth.json           账号记录（当前账号、显示名、时间）
+├─ theme.json / theme.css      外观参数
 └─ settings.json               设置
 ```
 
@@ -140,17 +158,20 @@
 **Q：能不能刷题 / 刷作业？**
 A：不能，本工具只处理视频任务点。章节测验、作业、考试都会跳过。
 
-**Q：提示"没有找到可用的浏览器"**
-A：你切到了「系统 Chrome」引擎但这台机器没有 Chrome/Edge，切回「内置浏览器」即可。
-
 **Q：换电脑后登录态没了**
-A：内置浏览器是独立存储。重新扫码，或先在系统浏览器登录一次再点「登录态迁移」。
+A：内置浏览器按账号使用独立分区，同一台电脑上退出重开默认会保持登录（学习通的会话 Cookie 会自动转为持久 Cookie）。换电脑后重新扫码即可；课表缓存也会重新拉取。
+
+**Q：点「刷新课表」后提示登录态失效**
+A：账号记录会保留，但需要重新扫码登录；登录窗口会以 1000×720 打开，之前"纯白框"的问题已修复。
 
 **Q：刷完显示"还有没完成的"**
 A：那些是作业/题目类任务点，本工具不处理。
 
 **Q：视频播完进度不涨**
 A：看日志有没有「服务端没认可」，有的话程序会自动降速重刷。
+
+**Q：高倍速没被认可，降速重刷还要把视频从头看完吗？**
+A：不用。程序每 4 秒回查当前视频任务点，累计观看时长已经达标时立刻结束当前视频并进入下一个任务点。
 
 ## 开发
 
@@ -163,6 +184,7 @@ pnpm cli doctor                          # 环境自检
 pnpm cli catalog chaoxing                # 命令行拉课表
 pnpm cli run chaoxing --course=<COURSE_ID>
 pnpm cli run yuketang --course=<CLASSROOM_ID>
+pnpm test                                # 内核与更新辅助单元测试
 pnpm run dist                            # 打包单文件 exe
 ```
 
@@ -173,7 +195,7 @@ packages/
 └─ desktop/   Electron 壳：主进程 / preload / React 界面
 ```
 
-**core 不依赖 Electron**，出问题可以先用 `pnpm cli` 复现，不用起界面。
+**core 本身不依赖 Electron**，核心逻辑和单元测试可以单独跑；内置浏览器窗口由桌面主进程提供，所以 CLI 的浏览器/任务命令需要客户端正在运行（共用 CDP 端口）。
 
 ## 免责声明
 

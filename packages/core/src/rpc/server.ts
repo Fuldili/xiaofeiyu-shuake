@@ -4,7 +4,7 @@ import { EV } from '@cp/shared';
 import { CoreError, asCoreError } from '../errors';
 import { info } from '../log';
 import * as service from '../service';
-import { setBrowserProxy, getBrowserProxy } from '../config';
+import { handleHostResult } from '../hostBridge';
 
 type Handler = (params: any) => Promise<any>;
 
@@ -19,7 +19,6 @@ const handlers: Record<string, Handler> = {
   'catalog.cached': async (p) => service.getCachedCatalog(p && p.platform),
   'catalog.syncProgress': (p) => service.syncProgress((p && p.platform) || 'chaoxing', p || {}),
   'catalog.chapters': (p) => service.listChapters((p && p.platform) || 'chaoxing', p || {}),
-  'auth.exportCookies': (p) => service.exportCookies((p && p.platform) || 'chaoxing'),
   'app.checkUpdate': () => service.checkUpdate(),
   'session.login': (p) => service.login(p && p.platform, p || {}),
   'session.close': (p) => service.closePlatform(p && p.platform),
@@ -27,10 +26,6 @@ const handlers: Record<string, Handler> = {
   'session.logout': (p) => service.logout(p && p.platform, p && p.account),
   'session.switchAccount': (p) => service.switchAccount(p && p.platform, p && p.account),
   'session.clearCache': (p) => service.clearCache(p && p.platform),
-  'config.browserProxy': async (p) => {
-    if (p && p.mode) setBrowserProxy(String(p.mode));
-    return { mode: getBrowserProxy() };
-  },
   'task.start': (p) => service.startTask(p),
   'task.stop': (p) => service.stopTask((p && p.platform) || 'chaoxing'),
   'task.pause': (p) => service.pauseTask((p && p.platform) || 'chaoxing'),
@@ -80,6 +75,9 @@ export function startRpc(): void {
       write({ id: seq++, ok: false, error: '不是合法的 JSON', code: 'INTERNAL' });
       return;
     }
+    // 主进程对宿主请求的回执走同一条 stdin；它不是 RPC，直接交给 hostBridge。
+    if (handleHostResult(req)) return;
+    if (!req || typeof (req as any).method !== 'string') return;
     if (typeof req.id !== 'number') req.id = seq++;
     void dispatch(req);
   });

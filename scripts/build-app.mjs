@@ -73,7 +73,7 @@ fs.writeFileSync(path.join(APP, 'package.json'), JSON.stringify({
   name: 'xiaofeiyu',
   productName: 'XiaoFeiYu',
   version: VERSION,
-  description: 'XiaoFeiYu — 小肥鱼刷课（学习通）',
+  description: 'XiaoFeiYu — 小肥鱼刷课（学习通 / 雨课堂）',
   main: 'main/main.cjs',
   author: { name: 'XiaoFeiYu', email: 'noreply@example.com' },
   license: 'MIT',
@@ -86,20 +86,6 @@ fs.writeFileSync(path.join(APP, 'package.json'), JSON.stringify({
 const iconSrc = path.join(ROOT, 'packages/desktop/build');
 if (fs.existsSync(iconSrc)) {
   cpDir(iconSrc, path.join(APP, 'build'));
-}
-
-// 7. 内置浏览器占位
-const vendorBrowser = path.join(ROOT, 'vendor/browser');
-fs.mkdirSync(vendorBrowser, { recursive: true });
-const readme = path.join(vendorBrowser, 'README.txt');
-if (!fs.existsSync(readme)) {
-  fs.writeFileSync(readme, [
-    '把 Chrome for Testing 解压到这里，目录结构应为：',
-    '  vendor/browser/chrome-win64/chrome.exe',
-    '打包时会整体复制到 resources/browser，作为系统 Chrome / Edge 都找不到时的兜底。',
-    '下载：https://googlechromelabs.github.io/chrome-for-testing/',
-    '',
-  ].join('\n'), 'utf8');
 }
 
 const size = (p) => {

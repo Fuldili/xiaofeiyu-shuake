@@ -22,23 +22,14 @@ function resolveDataRoot(): string {
 }
 
 export const DATA_ROOT = resolveDataRoot();
-export const PROFILES = path.join(DATA_ROOT, 'profiles');
 export const RUNTIME = path.join(DATA_ROOT, 'runtime');
 export const LOGS = path.join(DATA_ROOT, 'logs');
 export const CATALOGS = path.join(DATA_ROOT, 'catalog');
 
 export function ensureDirs(): void {
-  for (const d of [DATA_ROOT, PROFILES, RUNTIME, LOGS, CATALOGS]) {
+  for (const d of [DATA_ROOT, RUNTIME, LOGS, CATALOGS]) {
     fs.mkdirSync(d, { recursive: true });
   }
-}
-
-export function profileDir(platform: string, account: string): string {
-  return path.join(PROFILES, platform, account);
-}
-
-export function lockFile(platform: string, account: string): string {
-  return path.join(RUNTIME, platform + '-' + account + '.lock');
 }
 
 export function catalogFile(platform: string, account = 'default'): string {

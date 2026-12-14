@@ -1,8 +1,19 @@
-import type { AppInfo, Catalog, PlatformState, RpcEvent } from '@cp/shared';
+import type { AppInfo, Catalog, PlatformState, RpcEvent, UpdateAsset } from '@cp/shared';
+
+export interface UpdateProgress {
+  phase: 'downloading' | 'verifying' | 'extracting' | 'ready' | 'installing' | 'error';
+  received?: number;
+  total?: number;
+  percent?: number | null;
+  error?: string;
+}
 
 export interface Bridge {
   call(method: string, params?: any): Promise<{ ok: boolean; result?: any; error?: string; code?: string }>;
   onEvent(cb: (msg: RpcEvent) => void): () => void;
+  updateDownload(asset: UpdateAsset): Promise<{ ok: boolean; filePath?: string; sourceName?: string; size?: number; sha256?: string; error?: string }>;
+  updateInstall(payload: { filePath: string; version?: string }): Promise<{ ok: boolean; restarting?: boolean; target?: string; error?: string }>;
+  onUpdateProgress(cb: (msg: UpdateProgress) => void): () => void;
   notify(title: string, body: string): Promise<boolean>;
   openExternal(url: string): Promise<void>;
   openPath(p: string): Promise<string>;
@@ -11,7 +22,10 @@ export interface Bridge {
   onCloseAsk(cb: () => void): () => void;
   closeAnswer(choice: 'quit' | 'tray' | 'cancel'): Promise<boolean>;
   titlebar(opts: { color: string; symbolColor: string; height: number }): Promise<boolean>;
-  importCookies(payload: { platform: string; account: string; cookies: any[] }): Promise<number>;
+  hostBounds(payload: { platform: string; account?: string; rect: { x: number; y: number; width: number; height: number } | null }): Promise<boolean>;
+  hostInfo(): Promise<Array<{ key: string; visible: boolean; bounds: { x: number; y: number; width: number; height: number }; mode?: string; attached?: string; loginVisible?: boolean }>>;
+  setActivePlatform?(platform: string | null): void;
+  setHostsSuppressed?(suppressed: boolean): void;
   getTheme(): Promise<{ theme: any; css: string; error?: string }>;
   setTheme(patch: any): Promise<{ theme: any; css: string; error?: string }>;
   resetTheme(): Promise<{ theme: any; css: string; error?: string }>;
@@ -31,8 +45,6 @@ export interface AppSettings {
   faceCapture: 'skip' | 'pause';
   rateMode: 'auto' | number;
   nodeGapSec: number;
-  browserProxy: 'direct' | 'system';
-  browserEngine: 'chrome' | 'electron';
   preventSleep: boolean;
   autoUpdate: boolean;
   conflictWarning: boolean;

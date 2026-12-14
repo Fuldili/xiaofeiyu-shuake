@@ -130,21 +130,30 @@ export interface TaskProgress {
 
 /* ---------------- 进程信息 ---------------- */
 
-export interface BrowserInfo {
-  path: string;
-  kind: 'chrome' | 'edge';
-  source: string;
-  /** 是否来自应用内置目录（resources/browser） */
-  bundled?: boolean;
-  version?: string;
-}
-
 export interface AppInfo {
   version: string;
   node: string;
   dataDir: string;
-  browser: BrowserInfo | null;
   platforms: PlatformId[];
+}
+
+/** 更新检查结果：只带版本信息和资产列表，下载/安装由桌面主进程执行。 */
+export interface UpdateAsset {
+  name: string;
+  size: number;
+  url: string;
+  /** GitHub 返回的摘要，例如 sha256:... */
+  digest?: string;
+}
+
+export interface UpdateInfo {
+  current: string;
+  latest: string;
+  hasUpdate: boolean;
+  url: string;
+  notes: string;
+  assets: UpdateAsset[];
+  asset?: UpdateAsset | null;
 }
 
 /* ---------------- RPC 协议 ---------------- */
@@ -185,7 +194,6 @@ export const EV = {
   taskState: 'task.state',
   taskPlan: 'task.plan',
   taskNode: 'task.node',
-  taskFrame: 'task.frame',
   taskHuman: 'task.human',
 } as const;
 
@@ -193,13 +201,6 @@ export const EV = {
 export interface TaskHumanEvent {
   platform: PlatformId;
   reason: string;
-}
-
-/** 刷课台的"视频片"：定时截一张当前播放画面（base64 jpeg） */
-export interface TaskFrameEvent {
-  platform: PlatformId;
-  dataUrl: string;
-  at: number;
 }
 
 /** 单个知识点结束（成功/跳过/失败） */
@@ -244,6 +245,15 @@ export interface TaskProgressEvent {
   remainingSec: number;
   /** 正在播的那个视频的实时进度 */
   video?: TaskVideoProgress;
+  /** 当前课程的总体任务点进度（进入新课程时切换） */
+  courseDone?: number;
+  courseTotal?: number;
+  /** 当前课程在本次任务里的知识点进度 */
+  coursePlanDone?: number;
+  coursePlanTotal?: number;
+  /** 当前是第几门课 / 一共几门课（从 0 开始） */
+  courseIndex?: number;
+  courseCount?: number;
 }
 
 export interface TaskLogEvent {

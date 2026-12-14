@@ -89,7 +89,7 @@ GET mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | `silentFaceCapture` | 1 = 静默人脸 | 风险信号 |
 | `randomFaceCaptureTimeList` | 非空 = 随机时点弹人脸 | **必须人工，不能硬闯** |
 
-实测：某课程 cards 有 `rt:"1"`（4x 失败、2x 可用）；某课程无 `rt`（8x 通过）。
+实测：有 `rt:"1"` 的课程 4x 失败、2x 可用；无 `rt` 的课程 8x 通过。
 
 **结论：倍速上限静态可判，删掉「拿短视频试跑 4x」这条探测路径。**
 

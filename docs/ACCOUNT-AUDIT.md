@@ -1,19 +1,19 @@
-﻿# 账号 / 课表 / 会话 子系统审计
+# 账号 / 课表 / 会话 子系统审计
 
-> 2026-12-06。这个文件记录每条链路的**约定**和**已知风险**，
-> 以后改这块先读它，别再靠打补丁。
+> 2026-12-06 初版；2026-12-14 按内置浏览器收尾更新。
+> 这个文件记录每条链路的**约定**和**已知风险**，以后改这块先读它，别再靠打补丁。
 
 ## 一、数据存放
 
 | 东西 | 位置 | 说明 |
 |---|---|---|
 | 账号表 | `runtime/auth.json` | `{ platform: { active, accounts:[{id,label,at}] } }` |
-| 浏览器 profile | `profiles/<platform>/<account>/` | 每个账号独立，换账号=换目录 |
+| 内置浏览器存储 | `Partitions/<platform>-<account>/` | 每个账号独立 partition，换账号=换存储 |
 | 课表缓存 | `catalog/<platform>-<account>.json` | 老版本是 `<platform>.json`，读的时候回退 |
 | 主题 | `theme.json` | — |
 
 **不变量**：
-1. 一份 profile 同时只能被一个 Chrome 实例占用 → 登录用可见窗口期间，不能同时跑无窗口任务。
+1. 每个账号一个宿主窗口（partition = platform-account）；登录显示窗口期间，同平台不能同时跑任务。宿主窗口按 `__cpHostKey` 识别，不能按 `ctx.pages()` 顺序猜。
 2. 课表缓存的 `platform` 字段必须等于文件名里的 platform（service 里有断言，不匹配直接报错）。
 3. 账号记录**只在用户主动退出时删除**；任何"判定失败"都不许删（上一版就是因为这个把账号弄丢的）。
 
@@ -21,10 +21,10 @@
 
 ### 登录 `session.login {platform, account?}`
 1. 账号 id = 指定值 → 否则当前 active → 否则 `default`
-2. 开**可见**窗口（headless 是启动参数，不能中途切）
+2. 开**可见**宿主窗口（1000×720，可聚焦）
 3. 轮询 `auth({navigate:false})`：只看 URL 是否还在登录页
-4. 检到登录 → 等 2.5s 让 cookie 落盘 → **关窗**
-5. 用 headless 重新打开同一 profile，跑 `auth({navigate:true})` **复核**（最多 3 次）
+4. 检到登录 → 等 2.5s 让 cookie 落盘 → **藏窗**
+5. 用同一 partition 重新开后台会话，跑 `auth({navigate:true})` **复核**（最多 3 次）
 6. 复核通过才写 auth.json 并广播 `auth.done`
 
 风险：第 5 步如果页面被风控（`antispiderShowVerify.ac`）挡住，会判未登录 → 抛 NEED_LOGIN。现在会识别成 CAPTCHA 并自动开窗。
@@ -44,12 +44,12 @@
 
 ### 切换账号 `session.switchAccount {platform, accountId}`
 1. 改 auth.json 的 active
-2. 关掉**其它账号**的会话（避免两个 profile 抢）
+2. 关掉**其它账号**的会话（当前只保留一个活动账号会话）
 3. 广播 `auth.done`，界面重新拉 states + 刷新课表
 
 ### 退出 `session.logout {platform, account?}`
 1. 关会话
-2. 删该账号 profile 里的 `Network/Cookies`
+2. 通知主进程对该账号 partition 执行 `clearStorageData()` + `clearCache()`（不是删系统 Chrome 的 Cookie 文件）
 3. 从 auth.json 移除该账号（**只删这一个**）
 4. 删该账号的课表缓存
 
@@ -57,9 +57,9 @@
 
 | 项 | 状态 |
 |---|---|
-| 多账号「添加账号」 | 逻辑通了，**没用真实第二账号跑过**（要扫码） |
+| 多账号「添加账号」 | 宿主窗口按 partition/key 隔离；已用非默认账号夹具跑过嵌入/显示隐藏测试，真实第二账号扫码仍需人工验收 |
 | 学习通风控 | 现在会被识别成 CAPTCHA 并自动开窗；用户需手动过验证码 |
-| TUN 代理 | `--no-proxy-server` 管不到，只能用户关 TUN |
+| 代理 | 系统浏览器时代的直连/代理开关已删除，内置浏览器按 Electron 默认网络环境运行；需要代理时在系统层处理 |
 | 雨课堂首次刷新 | 课程名要等后台同步（约 2 秒/门）才补齐；已加缓存合并，刷新后不会打回班级名 |
 
 ## 四、这次改了什么

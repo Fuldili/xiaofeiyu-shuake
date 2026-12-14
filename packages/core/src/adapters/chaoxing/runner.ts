@@ -5,6 +5,20 @@ import { CoreError } from '../../errors';
 import { catalogFile } from '../../paths';
 import { log as writeLog } from '../../log';
 
+/** 页面落到登录/风控页时抛 CAPTCHA，让任务层切可见窗口等用户处理。 */
+async function assertPageUsable(page: Page): Promise<void> {
+  let url = '';
+  try { url = page.url(); } catch { /* ignore */ }
+  if (/passport2?\.chaoxing|antispider|showverify|verifycode|captcha|\/login/i.test(url)) {
+    throw new CoreError('CAPTCHA', '学习通需要重新登录或完成人机验证', '请在弹出的内置浏览器窗口里完成');
+  }
+  let text = '';
+  try { text = await page.locator('body').innerText({ timeout: 1500 }); } catch { /* ignore */ }
+  if (/拖动滑块|滑块验证|安全验证|请完成验证|人机验证|操作异常|请输入验证码/.test(text.slice(0, 3000))) {
+    throw new CoreError('CAPTCHA', '学习通当前页面需要人工验证', '请在弹出的内置浏览器窗口里完成');
+  }
+}
+
 /* ============================ 类型 ============================ */
 
 export interface ChaoxingCourse {
@@ -261,9 +275,15 @@ export async function fetchChapterHtml(page: Page, course: ChaoxingCourse, cpi: 
   const t0 = Date.now();
   await page.goto(entryUrl(course, cpi), { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(e => emit('warn', 'goto 入口失败: ' + (e as Error).message));
   // 老实等 7 秒（页面里有一堆异步跳转，点早了会点错元素），但期间如果已经拿到章节就直接往下走
-  for (let i = 0; i < 14 && !html; i++) await sleep(500);
+  for (let i = 0; i < 14 && !html; i++) {
+    if (page.isClosed()) throw new CoreError('NO_BROWSER', '学习通页面已关闭，正在重建浏览器');
+    await sleep(500);
+  }
   if (!html) await page.evaluate(clickChapterTab).catch(() => { });
-  for (let i = 0; i < 30 && !html; i++) await sleep(500);
+  for (let i = 0; i < 30 && !html; i++) {
+    if (page.isClosed()) throw new CoreError('NO_BROWSER', '学习通页面已关闭，正在重建浏览器');
+    await sleep(500);
+  }
   emit('debug', '    章节树耗时 ' + (Date.now() - t0) + 'ms' + (html ? '' : '（超时）'));
   page.off('response', handler as any);
 
@@ -271,7 +291,10 @@ export async function fetchChapterHtml(page: Page, course: ChaoxingCourse, cpi: 
     const cf = page.frames().find(f => f.url().includes('studentcourse'));
     if (cf) html = await cf.content().catch(() => null);
   }
-  if (!html) throw new CoreError('PLATFORM', '没拉到章节树', '可能掉登录了，先用 catalog 命令确认还能读课表');
+  if (!html) {
+    await assertPageUsable(page);
+    throw new CoreError('PLATFORM', '没拉到章节树', '可能掉登录了，先用 catalog 命令确认还能读课表');
+  }
   return html;
 }
 
@@ -298,9 +321,10 @@ async function playVideo(
   stallSec = 420,
   noProgressSec = 90,
   onTick?: (t: { currentTime: number; duration: number; rate: number }) => void,
+  taskDone?: () => Promise<boolean>,
 ): Promise<NodeVideoResult> {
   // 1. 严格串行：先把其它所有 video 暂停，否则 drag 值会抖
-  for (const p of session.ctx.pages()) {
+  for (const p of await session.ownedPages()) {
     for (const f of p.frames()) {
       if (f === vf) continue;
       if (!/ananas\/modules\/video/.test(f.url())) continue;
@@ -351,6 +375,7 @@ async function playVideo(
   await sleep(600);
 
   const started = Date.now();
+  let lastTaskCheck = started;
   let lastLog = 0;
   let lastTick = -10;
   let realRate = rate;
@@ -390,6 +415,22 @@ async function playVideo(
     if (startPos === null) {
       startPos = st.t;
       if (st.t > 3) emit('info', '    从 ' + Math.round(st.t) + 's 续播');
+    }
+    // 服务端按累计观看时长判定任务点；降速重刷时可能播到一半就已经满足要求，
+    // 每 4 秒回查一次当前 video 任务点，认可了就提前停止，不等播完整个视频。
+    if (taskDone && Date.now() - lastTaskCheck >= 4000) {
+      lastTaskCheck = Date.now();
+      let done = false;
+      try { done = await taskDone(); } catch { /* 查询失败继续播放 */ }
+      if (done) {
+        await vf.evaluate(() => {
+          const v = document.querySelector('video') as HTMLVideoElement | null;
+          if (v) { try { v.pause(); } catch (e) { /* ignore */ } }
+        }).catch(() => { });
+        const used = (Date.now() - started) / 1000;
+        emit('info', '    该视频任务点已被认可，提前结束播放（已看 ' + fmt(used) + '）');
+        return { ok: true, reason: 'mid-complete', duration, usedSec: used, rate: realRate };
+      }
     }
     // 断网 / 流挂掉时 currentTime 会定住，这时候不能等满 stallSec
     if (st.t > lastPos + 0.25) {
@@ -441,7 +482,7 @@ async function playVideo(
 
 /* ============================ 单个知识点 ============================ */
 
-interface AttachmentLite {
+export interface AttachmentLite {
   type: string;
   objectId?: string;
   jobid?: string;
@@ -453,6 +494,40 @@ interface AttachmentLite {
   doublespeed?: number;
   module?: string;
   faceCount: number;
+}
+
+/** 每门课从设置/参数重新取初始最高倍速，上一门课降过速不影响下一门。 */
+export function startRateFor(opts: Pick<RunOptions, 'rateMode' | 'rate'>): number {
+  const mode = typeof opts.rateMode === 'number' ? opts.rateMode
+    : (typeof opts.rateMode === 'string' && opts.rateMode !== 'auto' ? Number(opts.rateMode) : 0);
+  return mode > 0 ? mode : (opts.rate || 16);
+}
+
+/** 撞到服务端不认：最高速降到 2x，2x 还不认才降到 1x。 */
+export function nextCourseRate(current: number): number {
+  return current > 2 ? 2 : 1;
+}
+
+export function isAttachmentDone(a: Pick<AttachmentLite, 'isPassed' | 'attDuration' | 'playTime'>): boolean {
+  return !!a.isPassed && (a.attDuration || 0) > 0
+    && ((a.playTime || 0) / 1000) >= (a.attDuration || 0) * 0.98;
+}
+
+/** 整章视频都已看完（允许剩作业/题目）：重进章节时直接跳过，别重播。 */
+export function shouldSkipNodeAsDone(atts: AttachmentLite[]): boolean {
+  const vids = atts.filter(a => a.type === 'video' && (a.attDuration || 0) > 0);
+  return vids.length > 0 && vids.every(isAttachmentDone)
+    && atts.every(a => a.type === 'video' || a.type === 'work');
+}
+
+/** 视频、文档、作业混排时的最终判定（纯函数，便于单测）。 */
+export function decideNodeOutcome(input: { videos: number; videosOk: number; docs: number; work: boolean; cardsUncredited: boolean }): { ok: boolean; reason?: string } {
+  if (input.videos === 0 && input.docs === 0) {
+    return { ok: false, reason: input.work ? 'work-only' : 'no-content' };
+  }
+  if (input.cardsUncredited) return { ok: false, reason: 'not-credited' };
+  if (input.videosOk !== input.videos) return { ok: false, reason: 'video-incomplete' };
+  return { ok: true };
 }
 
 async function readAttachments(cards: Frame): Promise<{ attachments: AttachmentLite[]; playingCapture: number; silentFace: number }> {
@@ -530,7 +605,7 @@ export async function listPendingVideoNodes(
     }
     return pending;
   } finally {
-    await page.close().catch(() => { });
+    await session.releasePage(page);
   }
 }
 
@@ -544,6 +619,7 @@ async function doNode(
   emit: (l: 'info' | 'warn' | 'error' | 'debug', m: string) => void,
 ): Promise<NodeResult> {
   const t0 = Date.now();
+  if (page.isClosed()) throw new CoreError('NO_BROWSER', '学习通页面已关闭，正在重建浏览器');
   const base: NodeResult = {
     knowledgeId: node.knowledgeId, title: node.title, ok: false,
     videos: 0, videosOk: 0, docs: 0, work: false, detail: [], elapsedSec: 0,
@@ -556,6 +632,8 @@ async function doNode(
   await page.goto(entryUrl(course, cpi), { waitUntil: 'domcontentloaded', timeout: 90000 })
     .catch(e => emit('warn', '  入口 goto 失败: ' + (e as Error).message));
   await sleep(7000);
+  if (page.isClosed()) throw new CoreError('NO_BROWSER', '学习通页面已关闭，正在重建浏览器');
+  await assertPageUsable(page);
 
   // ② 点「章节」tab
   await page.evaluate(clickChapterTab).catch(() => { });
@@ -563,7 +641,10 @@ async function doNode(
 
   // ③ 在章节 iframe 里调 toOld
   const cf = await waitFrame(page, /mycourse\/studentcourse/, 12);
-  if (!cf) return { ...base, reason: 'no-chapter-frame', elapsedSec: (Date.now() - t0) / 1000 };
+  if (!cf) {
+    await assertPageUsable(page);
+    return { ...base, reason: 'no-chapter-frame', elapsedSec: (Date.now() - t0) / 1000 };
+  }
 
   const called = await cf.evaluate((arg: { co: string; kn: string; cl: string }) => {
     const w = window as any;
@@ -626,9 +707,7 @@ async function doNode(
   const vidsAll = atts.filter(a => a.type === 'video' && (a.attDuration || 0) > 0);
   // 注意单位：playTime 是毫秒，attDuration 是秒
   const watchedSec = (a: { playTime?: number }) => (a.playTime || 0) / 1000;
-  const allVideosDone = vidsAll.length > 0
-    && vidsAll.every(a => a.isPassed && watchedSec(a) >= (a.attDuration || 0) * 0.98);
-  if (allVideosDone && atts.every(a => a.type === 'video' || a.type === 'work')) {
+  if (shouldSkipNodeAsDone(atts)) {
     emit('info', '  视频任务点都已完成（剩作业/题目），本节点跳过');
     return { ...base, ok: true, reason: 'already-done', videos: vidsAll.length, videosOk: vidsAll.length };
   }
@@ -678,8 +757,7 @@ async function doNode(
     const myAtt = videoAtts[myIdx];
     const atEnd = !!st0 && st0.d > 0 && st0.t >= st0.d - 3;
     // isPassed 有时在"打开过"就为 true，必须同时看 playTime 有没有到时长
-    const attDone = !!myAtt && myAtt.isPassed && (myAtt.attDuration || 0) > 0
-      && watchedSec(myAtt) >= (myAtt.attDuration || 0) * 0.98;
+    const attDone = !!myAtt && isAttachmentDone(myAtt);
     if (attDone || (!myAtt && atEnd)) {
       emit('info', '    第 ' + (myIdx + 1) + ' 个视频已完成（' +
         (myAtt ? Math.round(watchedSec(myAtt)) + '/' + Math.round(myAtt.attDuration || 0) + 's' : '已在结尾') + '），跳过');
@@ -691,25 +769,42 @@ async function doNode(
     const tick = (t: { currentTime: number; duration: number; rate: number }) => {
       opts.onVideoTick?.({ index: videoOk.length + 1, total: vfs.length, ...t });
     };
-    let r = await playVideo(session, target, rate, emit, opts.signal, opts.stallSec, opts.noProgressSec, tick);
+    // 降速重刷时，上次高倍速已经累计了一部分观看时长；中途回查 cards，
+    // 一旦当前 video 任务点被认可就停止播放，立刻处理下一个任务点。
+    const taskDoneCheck = async (): Promise<boolean> => {
+      try {
+        const st = await Promise.race([
+          fetchNodeStatus(session, course, cpi, node.knowledgeId),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('status-timeout')), 4000)),
+        ]);
+        const v = st.filter(a => a.type === 'video')[myIdx];
+        return !!v && v.isPassed;
+      } catch { return false; }
+    };
+    let r = await playVideo(session, target, rate, emit, opts.signal, opts.stallSec, opts.noProgressSec, tick, taskDoneCheck);
 
-    // 断网/卡死这种一次性的状况，隔 5 秒重试一次再判失败
-    const retriable = r.reason === 'stalled' || r.reason === 'no-duration';
-    const tries = (attempts.get(target) || 0) + 1;
+    // 卡死多半是被服务端限速或网络扛不住高倍速：降一半速重试，别原速硬顶
+    const stallRetriable = r.reason === 'stalled' || r.reason === 'no-duration';
+    let tries = (attempts.get(target) || 0) + 1;
     attempts.set(target, tries);
-    if (!r.ok && retriable && tries < 2 && !opts.signal?.aborted) {
-      emit('warn', '    失败: ' + r.reason + '，5 秒后重试一次');
-      await sleep(5000);
-      r = await playVideo(session, target, rate, emit, opts.signal, opts.stallSec, opts.noProgressSec, tick);
+    let playRate = rate;
+    while (!r.ok && stallRetriable && tries < 4 && !opts.signal?.aborted && playRate > 1) {
+      playRate = Math.max(1, Math.floor(playRate / 2));
+      emit('warn', '    播放卡住（' + r.reason + '），降到 ' + playRate + 'x 重试第 ' + (tries + 1) + ' 次');
+      await sleep(3000);
+      r = await playVideo(session, target, playRate, emit, opts.signal, opts.stallSec, opts.noProgressSec, tick, taskDoneCheck);
+      tries++;
+      attempts.set(target, tries);
     }
 
-    // 等播放器把收尾上报发完，读服务端结论
-    await sleep(2500);
+    // 等播放器把收尾上报发完，读服务端结论；中途已确认完成的不需要再等
+    const midComplete = r.ok && r.reason === 'mid-complete';
+    if (!midComplete) await sleep(2500);
     const credited = lastReport.passed;
-    if (credited === false) {
+    if (!midComplete && credited === false) {
       emit('warn', '    服务端没认可这次播放（isPassed=false）' + (rate > 2 ? '，这个知识点会降到 2x 重刷' : ''));
       r = { ...r, ok: false, reason: 'not-credited' } as NodeVideoResult;
-    } else if (credited === null && lastReport.raw) {
+    } else if (!midComplete && credited === null && lastReport.raw) {
       emit('debug', '    上报响应: ' + lastReport.raw.slice(0, 120));
     }
     videoOk.push(r);
@@ -721,7 +816,8 @@ async function doNode(
       emit('warn', '    失败: ' + (r.reason || 'unknown'));
       if (r.reason === 'aborted') break;
     }
-    await sleep(4000);
+    // 中途已完成就没有必要再等完整收尾间隔，尽快进入下一个视频/知识点
+    await sleep(midComplete ? 500 : 4000);
   }
 
   page.off('response', onReport as any);
@@ -789,11 +885,9 @@ async function doNode(
   base.detail = videoOk;
   base.elapsedSec = (Date.now() - t0) / 1000;
 
-  if (videoOk.length === 0 && docFrames.length === 0) {
-    return { ...base, ok: false, reason: work ? 'work-only' : 'no-content' };
-  }
-  base.ok = vOk === videoOk.length && !cardsUncredited;
-  if (!base.ok) base.reason = cardsUncredited ? 'not-credited' : 'video-incomplete';
+  const outcome = decideNodeOutcome({ videos: videoOk.length, videosOk: vOk, docs: docFrames.length, work, cardsUncredited });
+  base.ok = outcome.ok;
+  if (outcome.reason) base.reason = outcome.reason;
   return base;
 }
 
@@ -849,11 +943,7 @@ export async function runCourse(
 
   // 一门课的限制是统一的，但阶梯是「最高速 → 2x → 1x」：
   // 某章被判没认可就把这门课压到 2x；2x 还不行再压到 1x（保底）
-  const startRate = (() => {
-    const mode = typeof opts.rateMode === 'number' ? opts.rateMode
-      : (typeof opts.rateMode === 'string' && opts.rateMode !== 'auto' ? Number(opts.rateMode) : 0);
-    return mode > 0 ? mode : (opts.rate || 16);
-  })();
+  const startRate = startRateFor(opts);
   let courseRate = startRate;
   emit('info', '这门课从 x' + courseRate + ' 开始（每门课独立计算，不受上一门影响）');
 
@@ -872,17 +962,17 @@ export async function runCourse(
       let notCredited = r.videos > 0 && r.videosOk < r.videos;
       let guardDown = 0;
       while (notCredited && courseRate > 1 && guardDown++ < 2 && !opts.signal?.aborted) {
-        courseRate = courseRate > 2 ? 2 : 1;
+        courseRate = nextCourseRate(courseRate);
         emit('warn', '  这个知识点有 ' + (r.videos - r.videosOk) + ' 个视频没被认可 → 这门课剩下的全部改用 ' +
           courseRate + 'x，本节点重刷');
 
-        await np.close().catch(() => { });
+        await session.releasePage(np);
         const np2 = await session.newPage();
         await np2.addInitScript(guardFactory);
         try {
           r = await doNode(session, np2, course, cpi, node, { ...opts, rateMode: courseRate }, emit);
         } finally {
-          await np2.close().catch(() => { });
+          await session.releasePage(np2);
         }
         notCredited = r.videos > 0 && r.videosOk < r.videos;
       }
@@ -890,17 +980,14 @@ export async function runCourse(
         emit('warn', '  1x 也没被认可，这个知识点先跳过（可能是作业/题目类任务点），继续下一个');
       }
     } catch (e) {
+      if (e instanceof CoreError && (e.code === 'CAPTCHA' || e.code === 'NEED_LOGIN' || e.code === 'NO_BROWSER')) throw e;
+      const em = String((e && (e as Error).message) || e);
+      if (/Target page, context or browser has been closed|Target closed|browser has been closed|Page crashed|page was closed/i.test(em)) throw e;
       r = {
         knowledgeId: node.knowledgeId, title: node.title, ok: false,
-        reason: 'exception: ' + String(e).slice(0, 120),
+        reason: 'exception: ' + em.slice(0, 120),
         videos: 0, videosOk: 0, docs: 0, work: false, detail: [], elapsedSec: 0,
       };
-    } finally {
-      for (const p of session.ctx.pages()) {
-        // 内置引擎会把自己的界面页也列进来（file://），关掉它等于把软件关了
-        if (/^file:/i.test(p.url())) continue;
-        if (p !== mainPage) { await p.close().catch(() => { }); }
-      }
     }
 
     summary.nodes.push(r);

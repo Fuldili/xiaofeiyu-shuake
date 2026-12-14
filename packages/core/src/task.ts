@@ -4,11 +4,13 @@ import { EV } from '@cp/shared';
 import { CoreError, asCoreError } from './errors';
 import { emit } from './events';
 import { info, warn } from './log';
-import { catalogFile } from './paths';
+import { catalogFile, legacyCatalogFile } from './paths';
 import * as pool from './sessionPool';
 import * as authStore from './authStore';
 import { ADAPTERS } from './registry';
 import type { BrowserSession } from './browser/session';
+import { mapLimit } from './util/concurrency';
+import { enqueueOp, bumpEpoch, epochOf, opKey, queueIdle } from './platformOps';
 import {
   runCourse as runChaoxing,
   parseNodes, parseCourseProgress, fetchChapterHtml,
@@ -28,6 +30,8 @@ const CARDS_VERSION = '2025-0424-1038-3';
 const SKIP_TITLE = /测验|测试|考试|作业|问卷|投票/;
 /** 每个知识点的页面加载/切换开销（实测 15~20 秒） */
 const NODE_OVERHEAD_SEC = 18;
+/** 首次选课时逐知识点取 cards 的并发数；4 路足够快，也不会把平台接口打急 */
+const SCAN_CONCURRENCY = 4;
 /** 文档/PPT 不走上报接口，滚动阅读的固定估计 */
 const DOC_TASK_SEC = 25;
 /** 扫描结果缓存时间 */
@@ -80,6 +84,14 @@ interface CourseScan {
   yk?: YuketangCourse;
 }
 
+/** 一次任务中某门课的实时进度（课时切换、节点完成时更新） */
+interface CourseLiveStats {
+  done: number;
+  total: number;
+  planDone: number;
+  planTotal: number;
+}
+
 /* ============================ 状态 ============================ */
 
 /** 每个平台一个任务槽：学习通刷课的同时，雨课堂也能刷 */
@@ -111,6 +123,9 @@ function slotOf(platform: PlatformId): Slot {
 const legacy = slotOf('chaoxing');
 
 const scans = new Map<string, CourseScan>();
+function scanKey(platform: string, account: string, courseId: string): string {
+  return platform + '::' + (account || 'default') + '::' + courseId;
+}
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
@@ -136,7 +151,7 @@ export function isTaskBusy(platform?: PlatformId): boolean {
 function loadCatalog(platform: PlatformId): any {
   const account = authStore.activeAccount(platform);
   const files = [catalogFile(platform, account)];
-  if (account === 'default') files.push(catalogFile(platform, 'default'));
+  if (account === 'default') files.push(legacyCatalogFile(platform));
   for (const f of files) {
     try { return JSON.parse(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '')); } catch { /* 下一个 */ }
   }
@@ -223,8 +238,7 @@ async function scanChaoxing(session: BrowserSession, base: CourseScan): Promise<
     const prog = parseCourseProgress(html);
     const todo = nodes.filter((n: RawNode) => n.todo && !SKIP_TITLE.test(n.title));
 
-    const plan: PlanItem[] = [];
-    for (const n of todo) {
+    const plan = await mapLimit(todo, SCAN_CONCURRENCY, async (n): Promise<PlanItem> => {
       const atts = await fetchAttachments(session, course, n.knowledgeId);
       let sec = 0;
       for (const a of atts) {
@@ -236,8 +250,8 @@ async function scanChaoxing(session: BrowserSession, base: CourseScan): Promise<
           sec += DOC_TASK_SEC;
         }
       }
-      plan.push({ key: n.knowledgeId, title: n.title, remainingSec: Math.round(sec) + NODE_OVERHEAD_SEC });
-    }
+      return { key: n.knowledgeId, title: n.title, remainingSec: Math.round(sec) + NODE_OVERHEAD_SEC };
+    });
 
     const scan: CourseScan = {
       ...base,
@@ -247,11 +261,11 @@ async function scanChaoxing(session: BrowserSession, base: CourseScan): Promise<
       total: prog ? prog.total : nodes.length,
       at: Date.now(),
     };
-    scans.set(scan.courseId, scan);
+    scans.set(scanKey(base.platform, session.account, scan.courseId), scan);
     info('scan', base.courseName + ' 待完成 ' + plan.length + ' 个，预计 ' + Math.round(scan.remainingSec / 60) + ' 分钟');
     return scan;
   } finally {
-    await page.close().catch(() => { });
+    await session.releasePage(page);
   }
 }
 
@@ -272,13 +286,13 @@ async function scanYuketang(session: BrowserSession, base: CourseScan): Promise<
     total: chapter.leaves.length,
     at: Date.now(),
   };
-  scans.set(scan.courseId, scan);
+    scans.set(scanKey(base.platform, session.account, scan.courseId), scan);
   info('scan', base.courseName + ' 视频 ' + chapter.leaves.length + ' 个，待完成 ' + plan.length + ' 个');
   return scan;
 }
 
 async function getScan(session: BrowserSession, base: CourseScan, force = false): Promise<CourseScan> {
-  const hit = scans.get(base.courseId);
+  const hit = scans.get(scanKey(base.platform, session.account, base.courseId));
   if (!force && hit && Date.now() - hit.at < SCAN_TTL_MS) return hit;
   return base.platform === 'chaoxing' ? scanChaoxing(session, base) : scanYuketang(session, base);
 }
@@ -294,13 +308,32 @@ export interface EstimateCourse {
   remainingSec: number;
 }
 
-/** 估算串行化：并发调进来只会排队，不会同时开一堆扫描 */
-let estimateChain: Promise<any> = Promise.resolve();
+/** 估算结果缓存与去重：切平台/反复勾选不要在后台重复扫同一批课程 */
+const ESTIMATE_RESULT_TTL_MS = 20_000;
+const estimateCache = new Map<string, { at: number; result: EstimateResult }>();
+const estimateInflight = new Map<string, Promise<EstimateResult>>();
+interface EstimateResult { totalSec: number; courses: EstimateCourse[]; skipped?: boolean }
 
-export function estimateTask(opts: { platform: PlatformId; courseIds: string[] }): Promise<{ totalSec: number; courses: EstimateCourse[]; skipped?: boolean }> {
-  const run = () => doEstimate(opts);
-  const p = estimateChain.then(run, run);
-  estimateChain = p.then(() => undefined, () => undefined);
+function estimateKey(platform: PlatformId, account: string, courseIds: string[]): string {
+  return platform + '|' + account + '|' + [...courseIds].sort().join(',');
+}
+
+export function estimateTask(opts: { platform: PlatformId; courseIds: string[] }): Promise<EstimateResult> {
+  if (!opts.courseIds || !opts.courseIds.length) return Promise.resolve({ totalSec: 0, courses: [] });
+  const account = authStore.activeAccount(opts.platform);
+  const key = estimateKey(opts.platform, account, opts.courseIds);
+  const hit = estimateCache.get(key);
+  if (hit && Date.now() - hit.at < ESTIMATE_RESULT_TTL_MS) return Promise.resolve(hit.result);
+  const running = estimateInflight.get(key);
+  if (running) return running;
+  const opK = opKey(opts.platform, account);
+  // 用户来选课了，让后台进度同步让位；同平台操作排队，但另一平台完全并行
+  bumpEpoch(opK);
+  const p = enqueueOp(opK, () => doEstimate(opts)).then((result) => {
+    estimateCache.set(key, { at: Date.now(), result });
+    return result;
+  }).finally(() => { estimateInflight.delete(key); });
+  estimateInflight.set(key, p);
   return p;
 }
 
@@ -314,11 +347,19 @@ async function doEstimate(opts: { platform: PlatformId; courseIds: string[] }): 
     // 同平台在刷课时别再开一个浏览器抢 profile；别的平台可以并行算
     return { totalSec: estSlot.progress ? estSlot.progress.remainingSec : 0, courses: [] };
   }
+  info('estimate', opts.platform + ' 开始后台分析 ' + opts.courseIds.length + ' 门课');
+  const account = authStore.activeAccount(opts.platform);
+  const opK = opKey(opts.platform, account);
+  const myEpoch = epochOf(opK);
 
-  const session = await pool.acquire(opts.platform, { headless: true, account: authStore.activeAccount(opts.platform) });
+  const session = await pool.acquire(opts.platform, { headless: true, account });
   try {
     const courses: EstimateCourse[] = [];
     for (const id of opts.courseIds) {
+      if (epochOf(opK) !== myEpoch) {
+        info('estimate', opts.platform + ' 分析被新的用户操作打断，先让位');
+        return { totalSec: 0, courses: [], skipped: true };
+      }
       const base = resolveCourse(opts.platform, id);
       const scan = await getScan(session, base);
       courses.push({
@@ -336,21 +377,49 @@ async function doEstimate(opts: { platform: PlatformId; courseIds: string[] }): 
     }
     throw err;
   } finally {
-    await pool.release(opts.platform, authStore.activeAccount(opts.platform)).catch(() => { });
+    await pool.release(opts.platform, account).catch(() => { });
   }
 }
 
 /* ============================ 任务 ============================ */
 
-/** 视频片：每 4 秒最多截一张，避免把 RPC 通道塞满 */
-const lastFrameAt = new Map<PlatformId, number>();
-async function maybeFrame(platform: PlatformId, session: BrowserSession): Promise<void> {
-  const now = Date.now();
-  if (now - (lastFrameAt.get(platform) || 0) < 2000) return;
-  lastFrameAt.set(platform, now);
-  const b64 = await session.captureJpeg().catch(() => null);
-  if (!b64) return;
-  emit(EV.taskFrame, { platform, dataUrl: 'data:image/jpeg;base64,' + b64, at: now });
+/** 页面是否停在登录页 / 人机验证页 / 风控提示上，需要用户操作内置浏览器。 */
+async function pageNeedsHuman(platform: PlatformId, page: import('playwright-core').Page): Promise<string | null> {
+  let url = '';
+  try { url = page.url(); } catch { /* ignore */ }
+  if (platform === 'chaoxing' && /passport2?\.chaoxing|antispider|showverify|verifycode|captcha|\/login/i.test(url)) {
+    return '学习通需要重新登录或完成人机验证';
+  }
+  if (platform === 'yuketang' && /\/web\?|passport|sso\.yuketang|\/login/i.test(url)) {
+    return '雨课堂需要重新扫码登录';
+  }
+  try {
+    const text = await page.evaluate(() => (document.body && document.body.innerText ? document.body.innerText.slice(0, 3000) : ''));
+    if (/拖动滑块|滑块验证|安全验证|请完成验证|人机验证|操作异常|请输入验证码/.test(text)) {
+      return platform === 'chaoxing' ? '学习通需要完成页面验证' : '雨课堂需要人工确认页面提示';
+    }
+  } catch { /* 页面可能在导航或已关闭 */ }
+  return null;
+}
+
+async function detectHumanRequired(session: BrowserSession, platform: PlatformId): Promise<string | null> {
+  try {
+    for (const page of await session.ownedPages()) {
+      const hit = await pageNeedsHuman(platform, page);
+      if (hit) return hit;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+/** 等到用户在内置浏览器里处理完登录/验证后，页面离开风控/登录状态。 */
+async function waitForHumanResolved(session: BrowserSession, platform: PlatformId, signal: AbortSignal): Promise<boolean> {
+  const deadline = Date.now() + 15 * 60 * 1000;
+  while (!signal.aborted && Date.now() < deadline) {
+    if (!(await detectHumanRequired(session, platform))) return true;
+    await sleep(2000);
+  }
+  return false;
 }
 
 async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptions, ctrl: AbortController): Promise<void> {
@@ -359,7 +428,45 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
   for (const id of opts.courseIds) {
     if (ctrl.signal.aborted) return;
     const base = resolveCourse(opts.platform, id);
-    list.push(await getScan(sessionRef.current, base));
+    let loaded = false;
+    for (let attempt = 0; attempt < 4 && !loaded; attempt++) {
+      try {
+        list.push(await getScan(sessionRef.current, base));
+        loaded = true;
+      } catch (e) {
+        if (ctrl.signal.aborted) return;
+        const msg = asCoreError(e).message;
+        let humanMsg: string | null = /验证码|captcha|antispider|人机|滑块|登录态|未登录/i.test(msg) ? msg : null;
+        if (!humanMsg) humanMsg = await detectHumanRequired(sessionRef.current, opts.platform).catch(() => null);
+        if (humanMsg) {
+          st.humanNotified = true;
+          emit(EV.taskHuman, { platform: opts.platform, reason: humanMsg });
+          emit(EV.taskLog, {
+            platform: opts.platform, level: 'warn', at: Date.now(),
+            msg: '读取任务点前需要人工处理（' + humanMsg.slice(0, 40) + '），已打开内置浏览器，处理完会自动继续',
+          });
+          const acc = authStore.activeAccount(opts.platform);
+          await pool.release(opts.platform, acc).catch(() => { });
+          sessionRef.current = await pool.acquire(opts.platform, { visible: true, headless: false, embedded: true, account: acc });
+          const resolved = await waitForHumanResolved(sessionRef.current, opts.platform, ctrl.signal);
+          if (!resolved) throw new CoreError('CAPTCHA', '等待人工处理超时：' + humanMsg, '请在浏览器窗口里完成登录/验证后重新开始');
+          await sleep(1000);
+          await pool.release(opts.platform, acc).catch(() => { });
+          sessionRef.current = await pool.acquire(opts.platform, { headless: true, account: acc });
+          continue;
+        }
+        if (attempt >= 2) throw e;
+        emit(EV.taskLog, {
+          platform: opts.platform, level: 'warn', at: Date.now(),
+          msg: '读取任务点中断（' + msg + '），正在重建浏览器后重试 ' + (attempt + 1) + '/3',
+        });
+        await sleep(1500);
+        const acc = authStore.activeAccount(opts.platform);
+        await pool.release(opts.platform, acc).catch(() => { });
+        sessionRef.current = await pool.acquire(opts.platform, { headless: true, account: acc });
+      }
+    }
+    if (!loaded) return;
   }
 
   const total = list.reduce((s, x) => s + x.plan.length, 0);
@@ -374,6 +481,12 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
     total,
     current: '准备中',
     remainingSec: Math.round(remaining),
+    courseDone: list[0] ? list[0].done : 0,
+    courseTotal: list[0] ? list[0].total : 0,
+    coursePlanDone: 0,
+    coursePlanTotal: list[0] ? list[0].plan.length : 0,
+    courseIndex: list.length ? 0 : undefined,
+    courseCount: list.length,
   };
   emit(EV.taskProgress, st.progress);
 
@@ -391,14 +504,26 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
   });
 
   let consecutiveFail = 0;
+  const courseStats = new Map<string, CourseLiveStats>();
+  let currentCourseIndex = 0;
 
-  const finishNode = (scan: CourseScan, key: string, title: string, ok: boolean, reason?: string) => {
-    if (ok) consecutiveFail = 0;
+  const finishNode = (scan: CourseScan, key: string, title: string, ok: boolean, reason?: string, points = 0) => {
+    if (ok) {
+      consecutiveFail = 0;
+      if (st.humanNotified) {
+        st.humanNotified = false;
+        emit(EV.taskHuman, { platform: opts.platform, reason: '' });
+      }
+    }
     else if (reason !== 'aborted') consecutiveFail++;
 
     const p = scan.plan.find(x => x.key === key);
     if (p) remaining = Math.max(0, remaining - p.remainingSec);
     done++;
+    const live = courseStats.get(scan.courseId) || { done: scan.done, total: scan.total, planDone: 0, planTotal: scan.plan.length };
+    if (reason !== 'aborted') live.planDone = Math.min(live.planTotal, live.planDone + 1);
+    if (ok && points > 0) live.done = live.total > 0 ? Math.min(live.total, live.done + points) : live.done + points;
+    courseStats.set(scan.courseId, live);
     st.progress = {
       platform: opts.platform,
       courseId: scan.courseId,
@@ -407,6 +532,12 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
       total,
       current: title,
       remainingSec: Math.round(remaining),
+      courseDone: live.done,
+      courseTotal: live.total,
+      coursePlanDone: live.planDone,
+      coursePlanTotal: live.planTotal,
+      courseIndex: currentCourseIndex,
+      courseCount: list.length,
     };
     emit(EV.taskProgress, st.progress);
     emit(EV.taskNode, { platform: opts.platform, key, title, ok, reason: reason || '' });
@@ -423,8 +554,32 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
   let totalScrubbed = 0;
   let finalRemaining = 0;
 
-  for (const scan of list) {
+  for (let courseIndex = 0; courseIndex < list.length; courseIndex++) {
+    const scan = list[courseIndex];
     if (ctrl.signal.aborted) break;
+
+    currentCourseIndex = courseIndex;
+    const live = courseStats.get(scan.courseId) || { done: scan.done, total: scan.total, planDone: 0, planTotal: scan.plan.length };
+    courseStats.set(scan.courseId, live);
+    // 进入新课程立刻同步顶部/底部/本门课进度；不能等第一个节点完成才换课程名。
+    st.progress = {
+      ...(st.progress as TaskProgressEvent),
+      platform: opts.platform,
+      courseId: scan.courseId,
+      courseName: scan.courseName,
+      done,
+      total,
+      current: live.planTotal > 0 ? '准备中' : '本门课待完成任务点已处理完',
+      remainingSec: Math.round(remaining),
+      video: undefined,
+      courseDone: live.done,
+      courseTotal: live.total,
+      coursePlanDone: live.planDone,
+      coursePlanTotal: live.planTotal,
+      courseIndex,
+      courseCount: list.length,
+    };
+    emit(EV.taskProgress, st.progress);
 
     for (let attempt = 0; ; attempt++) {
       if (ctrl.signal.aborted) break;
@@ -438,19 +593,20 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
               if (!st.progress) return;
               st.progress = { ...st.progress, current: node.title || node.knowledgeId, video: undefined };
               emit(EV.taskProgress, st.progress);
-              void maybeFrame(opts.platform, sessionRef.current);
             },
             onVideoTick: (v) => {
               if (!st.progress) return;
               st.progress = { ...st.progress, video: v };
               emit(EV.taskProgress, st.progress);
-              void maybeFrame(opts.platform, sessionRef.current);
             },
             rateMode: opts.prefs?.rateMode,
             onlyKeys: opts.onlyKeys,
             nodeGapMs: opts.prefs?.nodeGapSec ? [opts.prefs.nodeGapSec * 1000, opts.prefs.nodeGapSec * 1000 + 1000] : undefined,
             onNodeFinished: (node: RawNode, result: NodeResult) => {
-              finishNode(scan, node.knowledgeId, node.title || node.knowledgeId, result.ok, result.reason);
+              const credited = result.ok
+                ? (result.detail || []).filter(v => v.ok && v.reason !== 'already').length + (result.docs || 0)
+                : 0;
+              finishNode(scan, node.knowledgeId, node.title || node.knowledgeId, result.ok, result.reason, credited);
               if (result.reason === 'face-capture' && opts.prefs?.faceCapture === 'pause' && !ctrl.signal.aborted) {
                 st.lastError = '遇到人脸抓拍任务点，已暂停。处理完再点继续。';
                 st.paused = true;
@@ -474,11 +630,10 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
               if (!st.progress) return;
               st.progress = { ...st.progress, video: v };
               emit(EV.taskProgress, st.progress);
-              void maybeFrame(opts.platform, sessionRef.current);
             },
             nodeGapMs: opts.prefs?.nodeGapSec ? [opts.prefs.nodeGapSec * 1000, opts.prefs.nodeGapSec * 1000 + 1000] : undefined,
             onNodeFinished: (leaf, ok, reason) => {
-              finishNode(scan, leaf.id, leaf.name || leaf.id, ok, reason);
+              finishNode(scan, leaf.id, leaf.name || leaf.id, ok, reason, ok ? 1 : 0);
             },
           });
         }
@@ -486,30 +641,44 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
       } catch (e) {
         if (ctrl.signal.aborted) break;
         const msg = asCoreError(e).message;
+        if (attempt >= 3) throw e;
 
-        // 验证码 / 人机校验 / 网络异常：先把浏览器切成可见窗口让人处理，再继续重试
-        if (/验证码|captcha|antispider|人机|滑块/i.test(msg) && !st.humanNotified) {
+        // 验证码 / 登录态失效 / 风控页：切到可见的内置浏览器，等用户处理完再接着刷
+        let humanMsg: string | null = /验证码|captcha|antispider|人机|滑块|登录态|未登录/i.test(msg) ? msg : null;
+        if (!humanMsg) humanMsg = await detectHumanRequired(sessionRef.current, opts.platform).catch(() => null);
+        if (humanMsg) {
           st.humanNotified = true;
-          emit(EV.taskHuman, { platform: opts.platform, reason: msg });
+          emit(EV.taskHuman, { platform: opts.platform, reason: humanMsg });
           emit(EV.taskLog, {
             platform: opts.platform, level: 'warn', at: Date.now(),
-            msg: '检测到需要人工处理（' + msg.slice(0, 40) + '），已打开浏览器窗口，处理完会自动继续',
+            msg: '检测到需要人工处理（' + humanMsg.slice(0, 40) + '），已打开内置浏览器，处理完会自动继续',
           });
           try {
             const acc = authStore.activeAccount(opts.platform);
             await pool.release(opts.platform, acc).catch(() => { });
-            sessionRef.current = await pool.acquire(opts.platform, { visible: true, headless: false, account: acc });
-          } catch { /* 打不开就继续重试 */ }
+            sessionRef.current = await pool.acquire(opts.platform, { visible: true, headless: false, embedded: true, account: acc });
+            const resolved = await waitForHumanResolved(sessionRef.current, opts.platform, ctrl.signal);
+            if (!resolved) throw new CoreError('CAPTCHA', '等待人工处理超时：' + humanMsg, '请在浏览器窗口里完成登录/验证后重新开始');
+            await sleep(1000);
+            await pool.release(opts.platform, acc).catch(() => { });
+            sessionRef.current = await pool.acquire(opts.platform, { headless: true, account: acc });
+            emit(EV.taskLog, { platform: opts.platform, level: 'info', at: Date.now(), msg: '人工处理已完成，继续刷课' });
+            continue;
+          } catch (he) {
+            if (ctrl.signal.aborted) break;
+            emit(EV.taskLog, { platform: opts.platform, level: 'error', msg: '处理人工验证失败：' + asCoreError(he).message, at: Date.now() });
+            throw he;
+          }
         }
 
-        if (attempt >= 3) throw e;
         emit(EV.taskLog, {
           platform: opts.platform, level: 'warn', at: Date.now(),
           msg: '课程任务中断（' + msg + '），正在重建浏览器后重试 ' + (attempt + 1) + '/3',
         });
         await sleep(2000);
-        await pool.release(opts.platform, authStore.activeAccount(opts.platform)).catch(() => { });
-        sessionRef.current = await pool.acquire(opts.platform, { headless: true, account: authStore.activeAccount(opts.platform) });
+        const account = authStore.activeAccount(opts.platform);
+        await pool.release(opts.platform, account).catch(() => { });
+        sessionRef.current = await pool.acquire(opts.platform, { headless: true, account });
       }
     }
   }
@@ -519,7 +688,8 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
     emit(EV.taskLog, { platform: opts.platform, level: 'info', at: Date.now(), msg: '全部课程跑完，开始自检任务点…' });
     try {
       const { listPendingVideoNodes } = await import('./adapters/chaoxing/runner');
-      for (const sc of list) {
+      for (let ci = 0; ci < list.length; ci++) {
+        const sc = list[ci];
         if (ctrl.signal.aborted) break;
         const cpi = String((sc.cx as any)?.cpi || '');
         const pending = await listPendingVideoNodes(sessionRef.current, sc.cx as ChaoxingCourse, cpi, (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }));
@@ -532,10 +702,40 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
           msg: '自检：' + sc.courseName + ' 还有 ' + pending.length + ' 个知识点的视频没刷到，补刷一遍',
         });
         totalScrubbed += pending.length;
+        const live = courseStats.get(sc.courseId) || { done: sc.done, total: sc.total, planDone: 0, planTotal: sc.plan.length };
+        const selfTotal = opts.maxPerCourse ? Math.min(pending.length, opts.maxPerCourse) : pending.length;
+        let selfDone = 0;
+        currentCourseIndex = ci;
+        st.progress = {
+          ...(st.progress as TaskProgressEvent),
+          platform: opts.platform, courseId: sc.courseId, courseName: sc.courseName,
+          current: '自检补刷', video: undefined,
+          courseDone: live.done, courseTotal: live.total,
+          coursePlanDone: 0, coursePlanTotal: selfTotal,
+          courseIndex: ci, courseCount: list.length,
+          remainingSec: Math.round(remaining),
+        };
+        emit(EV.taskProgress, st.progress);
         await runChaoxing(sessionRef.current, sc.cx as ChaoxingCourse, {
           signal: ctrl.signal,
+          max: opts.maxPerCourse,
           onlyKeys: pending,
           onLog: (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
+          onNodeFinished: (node, result) => {
+            if (result.reason !== 'aborted') selfDone++;
+            if (result.ok) {
+              const credited = (result.detail || []).filter(v => v.ok && v.reason !== 'already').length + (result.docs || 0);
+              live.done = live.total > 0 ? Math.min(live.total, live.done + credited) : live.done + credited;
+            }
+            if (st.progress && st.progress.courseId === sc.courseId) {
+              st.progress = {
+                ...st.progress,
+                courseDone: live.done, coursePlanDone: Math.min(selfTotal, selfDone),
+                current: node.title || node.knowledgeId, video: undefined,
+              };
+              emit(EV.taskProgress, st.progress);
+            }
+          },
           rateMode: 2,
         }).catch(() => { });
         const again = await listPendingVideoNodes(sessionRef.current, sc.cx as ChaoxingCourse, cpi, () => { }).catch(() => [] as string[]);
@@ -561,7 +761,8 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
     emit(EV.taskLog, { platform: opts.platform, level: 'info', at: Date.now(), msg: '全部课程跑完，开始自检视频进度…' });
     try {
       const { fetchChapter, runCourse } = await import('./adapters/yuketang/runner');
-      for (const sc of list) {
+      for (let ci = 0; ci < list.length; ci++) {
+        const sc = list[ci];
         if (ctrl.signal.aborted) break;
         const ch = await fetchChapter(sessionRef.current, { classroomId: String((sc.yk as any)?.classroomId || sc.courseId), name: sc.courseName });
         const todo = ch.leaves.filter(l => l.progress < 0.9);
@@ -573,9 +774,36 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
           platform: opts.platform, level: 'warn', at: Date.now(),
           msg: '自检：' + sc.courseName + ' 还有 ' + todo.length + ' 个视频没完成，补刷一遍',
         });
+        const live = courseStats.get(sc.courseId) || { done: sc.done, total: sc.total, planDone: 0, planTotal: sc.plan.length };
+        const selfTotal = opts.maxPerCourse ? Math.min(todo.length, opts.maxPerCourse) : todo.length;
+        let selfDone = 0;
+        currentCourseIndex = ci;
+        st.progress = {
+          ...(st.progress as TaskProgressEvent),
+          platform: opts.platform, courseId: sc.courseId, courseName: sc.courseName,
+          current: '自检补刷', video: undefined,
+          courseDone: live.done, courseTotal: live.total,
+          coursePlanDone: 0, coursePlanTotal: selfTotal,
+          courseIndex: ci, courseCount: list.length,
+          remainingSec: Math.round(remaining),
+        };
+        emit(EV.taskProgress, st.progress);
         await runCourse(sessionRef.current, { classroomId: String((sc.yk as any)?.classroomId || sc.courseId), name: sc.courseName }, {
           signal: ctrl.signal,
+          max: opts.maxPerCourse,
           onLog: (level: any, msg: any) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
+          onNodeFinished: (leaf, ok, reason) => {
+            if (reason !== 'aborted') selfDone++;
+            if (ok) live.done = live.total > 0 ? Math.min(live.total, live.done + 1) : live.done + 1;
+            if (st.progress && st.progress.courseId === sc.courseId) {
+              st.progress = {
+                ...st.progress,
+                courseDone: live.done, coursePlanDone: Math.min(selfTotal, selfDone),
+                current: leaf.name || leaf.id, video: undefined,
+              };
+              emit(EV.taskProgress, st.progress);
+            }
+          },
         }).catch(() => { });
         const after = await fetchChapter(sessionRef.current, { classroomId: String((sc.yk as any)?.classroomId || sc.courseId), name: sc.courseName }).catch(() => null);
         const left = after ? after.leaves.filter(l => l.progress < 0.9).length : 0;
@@ -610,9 +838,12 @@ export async function startTask(opts: StartOptions): Promise<void> {
   st.paused = false;
   st.lastError = undefined;
   st.progress = null;
+  st.humanNotified = false;
 
-  // 预估也在用同一个 profile/浏览器；不等它结束就开跑，会被它的 finally 关掉
-  await estimateChain.catch(() => { });
+  // 同平台的后台操作（进度同步/估算）先收尾；让长同步尽快让位，另一个平台的任务不会互相等
+  const opK = opKey(opts.platform, authStore.activeAccount(opts.platform));
+  bumpEpoch(opK);
+  await queueIdle(opK);
 
   const session = await pool.acquire(opts.platform, { headless: true, account: authStore.activeAccount(opts.platform) });
   const auth = await ADAPTERS[opts.platform].auth(session, { navigate: true }).catch(() => ({ loggedIn: false } as any));

@@ -3,12 +3,14 @@
  * Electron 主进程只做三件事：开窗、管 core 子进程、转发 IPC。
  * 任何平台逻辑都不许写在这里 —— 出问题时要能脱离 Electron 用 CLI 复现。
  */
-const { app, BrowserWindow, ipcMain, shell, Notification, dialog, Tray, Menu, nativeImage, clipboard, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, BaseWindow, WebContentsView, ipcMain, shell, Notification, dialog, Tray, Menu, nativeImage, clipboard, powerSaveBlocker, net, session } = require('electron');
 const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const { spawn, execFileSync } = require('node:child_process');
 const readline = require('node:readline');
+const { registerUpdateHandlers } = require('./update-main.cjs');
 
 const DEV_URL = process.env.CP_DEV_URL || '';
 const isDev = !!DEV_URL;
@@ -52,9 +54,6 @@ const DEFAULT_SETTINGS = {
   faceCapture: 'skip',
   rateMode: 'auto',
   nodeGapSec: 3,
-  browserProxy: 'direct',
-  // 默认内置引擎：别人的电脑不用另装浏览器
-  browserEngine: 'electron',
   preventSleep: true,
   autoUpdate: false,
   conflictWarning: true,
@@ -67,6 +66,9 @@ function loadSettings() {
   try {
     const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
     settings = { ...DEFAULT_SETTINGS, ...raw };
+    // 旧版本遗留的系统浏览器选项，全部丢掉（现在只有内置浏览器）
+    delete settings.browserEngine;
+    delete settings.browserProxy;
   } catch { /* 第一次跑没有文件 */ }
 }
 
@@ -118,8 +120,7 @@ function startCore() {
       ELECTRON_RUN_AS_NODE: '1',
       CP_DATA_DIR: app.getPath('userData'),
       CP_CDP_PORT: String(CDP_PORT),
-      // 内置浏览器开关（改完需要重启应用）
-      CP_BROWSER_ENGINE: settings.browserEngine === 'electron' ? 'electron' : 'chrome',
+      CP_APP_VERSION: app.getVersion(),
     },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -140,29 +141,39 @@ function startCore() {
     let msg;
     try { msg = JSON.parse(text); } catch { return; }
     if (msg.type === 'host') {
-      try {
-        if (msg.action === 'ensure') ensureHostWindow(msg.platform, msg.account, msg.visible);
-        else if (msg.action === 'visible') setHostVisible(msg.platform, msg.account, msg.visible);
-        else if (msg.action === 'destroy') destroyHosts();
-        core.stdin.write(JSON.stringify({ id: msg.id, ok: true, result: { port: CDP_PORT } }) + '\n');
-      } catch (e) {
-        core.stdin.write(JSON.stringify({ id: msg.id, ok: false, error: String(e) }) + '\n');
+      if (msg.action === 'clearPartition') {
+        void (async () => {
+          const requestId = msg.requestId;
+          const reply = (obj) => { try { core && core.stdin.write(JSON.stringify({ type: 'hostResult', requestId, ...obj }) + '\n'); } catch { /* ignore */ } };
+          try {
+            const { session } = require('electron');
+            const key = String(msg.platform) + '-' + String(msg.account || 'default');
+            const ses = session.fromPartition('persist:' + key);
+            if (msg.scope === 'cache') {
+              await ses.clearCache();
+            } else {
+              await ses.clearStorageData();
+              await ses.clearCache();
+            }
+            mlog('cleared partition ' + key + ' scope=' + (msg.scope || 'all'));
+            reply({ ok: true, result: true });
+          } catch (e) {
+            mlog('clearPartition failed: ' + e);
+            reply({ ok: false, error: String(e) });
+          }
+        })();
+        return;
       }
+      try {
+        if (msg.action === 'ensure') ensureHostWindow(msg.platform, msg.account, msg.visible, msg.embedded);
+        else if (msg.action === 'visible') setHostVisible(msg.platform, msg.account, msg.visible, msg.embedded);
+        else if (msg.action === 'destroy') destroyHosts();
+      } catch (e) { mlog('host action failed: ' + e); }
       return;
     }
     if (msg.type === 'event') {
       if (msg.event === 'task.state') {
         const st = msg.data && msg.data.state;
-        // 内置引擎：暂停时把窗口亮出来让人手动点，继续刷时再藏回去
-        if (settings.browserEngine === 'electron' && msg.data && msg.data.platform) {
-          const showHost = st === 'paused';
-          for (const key of hosts.keys()) {
-            if (key.startsWith(String(msg.data.platform) + '-')) {
-              const w = hosts.get(key);
-              try { if (showHost) { w.show(); w.focus(); } else { w.hide(); } } catch { /* ignore */ }
-            }
-          }
-        }
         updateSleepBlocker(st === 'running' || st === 'paused' || st === 'stopping');
         if (st === 'done' && settings.notifyOnDone !== false) {
           try {
@@ -214,6 +225,31 @@ function callCore(method, params) {
 
 /* ---------------- 窗口 ---------------- */
 
+/** Windows 任务栏/固定图标：setIcon + setAppDetails 都设，并在首次显示后再套一次。 */
+function applyTaskbarIdentity(w) {
+  if (!w || w.isDestroyed()) return;
+  try {
+    const icoPath = app.isPackaged
+      ? path.join(process.resourcesPath, 'build', 'icon.ico')
+      : path.join(__dirname, '..', 'build', 'icon.ico');
+    if (!fs.existsSync(icoPath)) { mlog('icon.ico missing at ' + icoPath); return; }
+    w.setIcon(nativeImage.createFromPath(icoPath));
+    mlog('setIcon ok: ' + icoPath);
+    // 开发态 process.execPath 是 electron.exe，调用 setAppDetails 可能让 Windows 记住
+    // 一个指向 electron.exe 的「Electron」快捷方式，任务栏就会继续显示 Electron 默认图标。
+    // 只在打包版绑定 AppID/relaunchCommand。
+    if (!app.isPackaged) return;
+    w.setAppDetails({
+      appId: 'com.xiaofeiyu.shuake',
+      appIconPath: icoPath,
+      appIconIndex: 0,
+      relaunchCommand: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath,
+      relaunchDisplayName: '小肥鱼刷课',
+    });
+    mlog('setAppDetails ok: ' + icoPath);
+  } catch (e) { mlog('applyTaskbarIdentity failed: ' + e); }
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1200,
@@ -245,7 +281,11 @@ function createWindow() {
     },
   });
 
-  win.once('ready-to-show', () => win.show());
+  win.once('ready-to-show', () => {
+    win.show();
+    // 首次显示后任务栏按钮才真正创建；此时再绑一次 AUMID/图标，解决部分机器显示 Electron 默认图标的问题
+    applyTaskbarIdentity(win);
+  });
 
   if (isDev) {
     win.loadURL(DEV_URL);
@@ -277,24 +317,24 @@ function createWindow() {
     e.preventDefault();
     // 不用原生对话框：在 close 事件里弹模态框，Windows 上返回值不可靠（-1），
     // 上一版甚至会把界面卡住、连托盘都不建。改成问渲染进程要答案。
+    // 窗口隐藏/最小化时从任务栏关闭：先恢复并聚焦，再在窗口里弹关闭方式选择框。
+    if (!win.isVisible() || win.isMinimized()) {
+      try {
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+      } catch { /* ignore */ }
+      mlog('close requested while hidden/minimized; restoring window for close dialog');
+    }
     mlog('close requested, action=' + action);
     askCloseViaRenderer();
   });
 
   win.on('closed', () => { win = null; });
+  // 嵌入式宿主视图是主窗口的子视图：主窗口隐藏/最小化时它们会一起隐藏，不再需要单独 show/hide。
 
-  // Windows 任务栏对运行时的 PNG 支持不稳，显式再设一次 ICO
-  try {
-    const icoPath = app.isPackaged
-      ? path.join(process.resourcesPath, 'build', 'icon.ico')
-      : path.join(__dirname, '..', 'build', 'icon.ico');
-    if (fs.existsSync(icoPath)) {
-      win.setIcon(nativeImage.createFromPath(icoPath));
-      mlog('setIcon ok: ' + icoPath);
-    } else {
-      mlog('icon.ico missing at ' + icoPath);
-    }
-  } catch (e) { mlog('setIcon failed: ' + e); }
+  // Windows 任务栏对运行时的 PNG 支持不稳，显式设置 ICO + AUMID
+  applyTaskbarIdentity(win);
 }
 
 /** 真正退出：延迟到当前事件循环之后，并用 app.exit 兜底（在 close 回调里直接 quit 会被吞） */
@@ -302,10 +342,16 @@ function createWindow() {
 async function flushSessions() {
   try {
     const { session } = require('electron');
-    const keys = Array.from(hosts.keys());
+    const keys = Array.from(new Set([...hosts.keys(), ...cookieWatchKeys]));
     try { await session.defaultSession.flushStorageData(); } catch { /* ignore */ }
     for (const key of keys) {
-      try { await session.fromPartition('persist:' + key).flushStorageData(); } catch { /* ignore */ }
+      try {
+        // 先把 session cookie 改成持久 cookie，再刷盘；否则学习通登录态过不了下次启动。
+        await persistSessionCookiesForKey(key);
+        const ses = session.fromPartition('persist:' + key);
+        await ses.flushStorageData();
+        try { await ses.cookies.flushStore(); } catch { /* ignore */ }
+      } catch { /* ignore */ }
     }
     mlog('flushed sessions: ' + keys.join(','));
   } catch (e) { mlog('flushSessions failed: ' + e); }
@@ -334,6 +380,8 @@ let closeAskTimer = null;
 /** 让渲染进程弹自己的对话框，15 秒没回应按退出处理，避免卡死关不掉 */
 function askCloseViaRenderer() {
   if (!win || win.isDestroyed()) { hardQuit('no window for close ask'); return; }
+  // 关闭确认框属于渲染层 DOM；先把内嵌视图藏起来，避免视频片盖住弹窗。
+  setHostsSuppressedForModal(true);
   try { win.webContents.send('cp:closeAsk', {}); } catch { /* ignore */ }
   if (closeAskTimer) clearTimeout(closeAskTimer);
   closeAskTimer = setTimeout(() => hardQuit('close ask timeout'), 15000);
@@ -425,77 +473,302 @@ ipcMain.handle('cp:notify', (_e, { title, body }) => {
 
 ipcMain.handle('cp:openExternal', (_e, url) => shell.openExternal(String(url)));
 
-/* ---------------- 内置浏览器宿主窗口 ---------------- */
+registerUpdateHandlers({ getWindow: () => win, hardQuit, mlog });
 
-const hosts = new Map();
+// 渲染层告诉主进程当前页面是不是某个平台的刷课台；人工验证时用它决定“内嵌全屏”还是弹 BaseWindow。
+ipcMain.on('cp:activePlatform', (_e, platform) => {
+  uiActivePlatform = (platform === 'chaoxing' || platform === 'yuketang') ? platform : null;
+});
+// 渲染层弹出任意模态框时通知主进程暂时收起内嵌视图，避免原生 WebContentsView 盖在弹窗上。
+ipcMain.on('cp:setHostsSuppressed', (_e, suppressed) => setHostsSuppressedForModal(suppressed));
 
-/** 按 platform-account 建一个独立 partition 的窗口，core 通过 CDP 接管它 */
-function ensureHostWindow(platform, account, visible) {
-  const key = String(platform) + '-' + String(account || 'default');
-  let w = hosts.get(key);
-  if (w && !w.isDestroyed()) {
-    if (visible) { w.show(); w.focus(); }
-    return w;
+/* ---------------- 内置浏览器宿主视图 ----------------
+ * 每个 platform-account 是一个 WebContentsView，不再是一个独立 BrowserWindow。
+ * 登录/人工验证时把它临时挂到一个 1000×720 的 BaseWindow；刷课时挂进主窗口的
+ * contentView，并贴到渲染层给出的“视频片”矩形。这样视频片是真正内嵌在刷课台里，
+ * 不会出现独立窗口拖动/DPI 偏移、只露浏览器左上角、切平台后窗口滞留的问题。
+ */
+
+const hosts = new Map(); // key -> { view, loginWin, mode: 'hidden'|'login'|'embed', attached: 'main'|'login'|null }
+let uiActivePlatform = null;
+let hostsSuppressedForModal = false;
+const cookieWatchKeys = new Set();
+const cookieSaveTimers = new Map();
+const COOKIE_SESSION_EXTEND_SEC = 30 * 24 * 60 * 60;
+
+/** 渲染层有模态弹窗（关闭确认、账号、完成提示等）时，先把内嵌浏览器视图藏起来，
+ *  否则原生子视图会盖在弹窗上面；弹窗从 DOM 移除后由渲染层通知恢复。 */
+function setHostsSuppressedForModal(suppressed) {
+  hostsSuppressedForModal = !!suppressed;
+  if (!hostsSuppressedForModal) return;
+  for (const [, entry] of hosts) {
+    if (!entry || !entry.view) continue;
+    if (entry.mode === 'embed' && entry.attached === 'main') {
+      try { entry.view.setVisible(false); } catch { /* ignore */ }
+    }
   }
-  w = new BrowserWindow({
-    width: 1280,
-    height: 860,
-    show: !!visible,
-    title: '小肥鱼刷课 · ' + key,
+}
+
+function cookieUrlFor(cookie) {
+  const host = String(cookie.domain || '').replace(/^\./, '');
+  const p = cookie.path || '/';
+  return (cookie.secure ? 'https://' : 'http://') + host + p;
+}
+
+/** 学习通的关键登录 Cookie 是 session cookie，Chromium 重启后不会保留；
+ *  退出/登录变化时把 session cookie 改存为 30 天持久 Cookie，保证下次打开仍登录。
+ *  不记录 cookie 值，只记录数量和分区名。 */
+async function persistSessionCookiesForKey(key) {
+  try {
+    const ses = session.fromPartition('persist:' + key);
+    const all = await ses.cookies.get({});
+    const sessionCookies = all.filter(c => c && c.session && c.name && c.domain);
+    if (!sessionCookies.length) return 0;
+    let ok = 0;
+    for (const c of sessionCookies) {
+      try {
+        const details = {
+          url: cookieUrlFor(c),
+          name: c.name,
+          value: c.value || '',
+          path: c.path || '/',
+          secure: !!c.secure,
+          httpOnly: !!c.httpOnly,
+          sameSite: c.sameSite || 'unspecified',
+          expirationDate: Math.floor(Date.now() / 1000) + COOKIE_SESSION_EXTEND_SEC,
+        };
+        if (!c.hostOnly) details.domain = c.domain;
+        await ses.cookies.set(details);
+        ok++;
+      } catch (e) { mlog('persist cookie failed ' + key + ' ' + c.name + ': ' + String(e).slice(0, 120)); }
+    }
+    if (ok > 0) {
+      try { await ses.cookies.flushStore(); } catch { /* ignore */ }
+      mlog('persisted session cookies: ' + key + ' (' + ok + ')');
+    }
+    return ok;
+  } catch (e) {
+    mlog('persistSessionCookies failed ' + key + ': ' + e);
+    return 0;
+  }
+}
+
+function watchSessionCookies(key) {
+  if (cookieWatchKeys.has(key)) return;
+  cookieWatchKeys.add(key);
+  try {
+    const ses = session.fromPartition('persist:' + key);
+    ses.cookies.on('changed', (_event, cookie, _cause, removed) => {
+      if (removed || !cookie || !cookie.session) return;
+      const old = cookieSaveTimers.get(key);
+      if (old) clearTimeout(old);
+      cookieSaveTimers.set(key, setTimeout(() => {
+        cookieSaveTimers.delete(key);
+        void persistSessionCookiesForKey(key);
+      }, 1200));
+    });
+  } catch (e) { mlog('watchSessionCookies failed ' + key + ': ' + e); }
+}
+
+/** 只有主窗口可见、没最小化，且当前刷课台就是该平台时，人工验证才留在刷课台里全屏显示 */
+function canEmbedHuman(platform) {
+  return !!platform && uiActivePlatform === platform
+    && win && !win.isDestroyed() && win.isVisible() && !win.isMinimized();
+}
+// 内嵌视频片按桌面逻辑视口缩放：站点按 1280 CSS 像素宽排版，再整体缩到视频片尺寸，
+// 避免小程序式重排导致只看到页面左上角。
+const HOST_LOGICAL_WIDTH = 1280;
+
+function applyHostZoom(entry, zoom) {
+  if (!entry || !entry.view || !entry.view.webContents) return;
+  try {
+    const z = Math.max(0.1, Math.min(3, zoom));
+    if (Math.abs(entry.view.webContents.getZoomFactor() - z) > 0.001) entry.view.webContents.setZoomFactor(z);
+  } catch { /* ignore */ }
+}
+
+function embedZoomFor(entry) {
+  try { return Math.max(0.1, entry.view.getBounds().width / HOST_LOGICAL_WIDTH); } catch { return 1; }
+}
+
+function hostKey(platform, account) {
+  return String(platform) + '-' + String(account || 'default');
+}
+
+/** 宿主占位页：深色底 + 提示，避免出现纯白闪烁 */
+function hostBootUrl(key) {
+  const html = '<!doctype html><html><head><meta charset="utf-8"><title>小肥鱼 · ' + key + '</title></head>' +
+    '<body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#101720;color:#9aa9bd;font:14px Segoe UI,sans-serif">正在准备内置浏览器…</body></html>';
+  return 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
+}
+
+function detachHostView(entry) {
+  const view = entry.view;
+  if (!view) return;
+  try {
+    if (entry.attached === 'main' && win && !win.isDestroyed()) win.contentView.removeChildView(view);
+    else if (entry.attached === 'login' && entry.loginWin && !entry.loginWin.isDestroyed()) entry.loginWin.contentView.removeChildView(view);
+  } catch (e) { mlog('detach host view failed: ' + e); }
+  entry.attached = null;
+}
+
+function destroyLoginWindow(entry) {
+  const lw = entry.loginWin;
+  entry.loginWin = null;
+  if (entry.attached === 'login') {
+    try { if (lw && !lw.isDestroyed()) lw.contentView.removeChildView(entry.view); } catch { /* ignore */ }
+    entry.attached = null;
+  }
+  if (lw && !lw.isDestroyed()) {
+    try { lw.destroy(); } catch { /* ignore */ }
+  }
+}
+
+/** 把宿主视图挂到主窗口 contentView；bringToFront 时提到最上层。不改变可见性。 */
+function ensureHostInMain(entry, bringToFront) {
+  if (!win || win.isDestroyed() || !entry.view) return false;
+  if (entry.attached === 'login' || entry.loginWin) destroyLoginWindow(entry);
+  if (entry.attached !== 'main') {
+    detachHostView(entry);
+    win.contentView.addChildView(entry.view); // 已在父视图时会自动提到最上层
+    entry.attached = 'main';
+  } else if (bringToFront) {
+    try { win.contentView.addChildView(entry.view); } catch { /* ignore */ }
+  }
+  return true;
+}
+
+function attachHostToMain(entry, visible, bringToFront) {
+  if (!ensureHostInMain(entry, !!bringToFront)) return false;
+  try { entry.view.setVisible(!!visible); } catch { /* ignore */ }
+  return true;
+}
+
+function createHostEntry(key) {
+  const view = new WebContentsView({
     webPreferences: {
       partition: 'persist:' + key,
+      preload: path.join(__dirname, 'host-preload.cjs'),
+      additionalArguments: ['--cp-host-key=' + key],
       contextIsolation: true,
+      nodeIntegration: false,
       backgroundThrottling: false,
     },
   });
-  try { w.webContents.setUserAgent(CHROME_UA); } catch { /* ignore */ }
-  w.loadURL('about:blank').catch(() => { });
-  hosts.set(key, w);
-  mlog('host window created: ' + key + ' visible=' + !!visible);
-  return w;
+  watchSessionCookies(key);
+  try { view.setBackgroundColor('#101720'); } catch { /* ignore */ }
+  try { view.setBorderRadius(10); } catch { /* ignore */ }
+  try { view.webContents.setUserAgent(CHROME_UA); } catch { /* ignore */ }
+  // 站点 window.open 出的第二窗口一律不另开，改成在当前宿主页里打开
+  try {
+    view.webContents.setWindowOpenHandler(({ url }) => {
+      mlog('host popup ' + key + ': ' + url);
+      if (/^https?:/i.test(url)) {
+        try { view.webContents.loadURL(url).catch(() => { }); } catch { /* ignore */ }
+      }
+      return { action: 'deny' };
+    });
+  } catch { /* ignore */ }
+  const entry = { view, loginWin: null, mode: 'hidden', attached: null };
+  try {
+    view.webContents.on('did-navigate', () => {
+      if (entry.mode === 'embed') applyHostZoom(entry, embedZoomFor(entry));
+      else if (entry.mode === 'login') applyHostZoom(entry, 1);
+    });
+  } catch { /* ignore */ }
+  view.webContents.loadURL(hostBootUrl(key)).catch(() => { });
+  attachHostToMain(entry, false);
+  return entry;
 }
 
-/** 把系统浏览器的 Cookie 写进内置浏览器的 partition（免扫码） */
-async function importCookies(platform, account, list) {
-  const { session } = require('electron');
-  const part = 'persist:' + String(platform) + '-' + String(account || 'default');
-  const ses = session.fromPartition(part);
-  let ok = 0;
-  for (const c of list || []) {
-    try {
-      const host = String(c.domain || '').replace(/^\./, '');
-      if (!host || !c.name) continue;
-      const url = (c.secure ? 'https://' : 'http://') + host + (c.path || '/');
-      await ses.cookies.set({
-        url,
-        name: String(c.name),
-        value: String(c.value ?? ''),
-        domain: c.domain,
-        path: c.path || '/',
-        secure: !!c.secure,
-        httpOnly: !!c.httpOnly,
-        // 会话 Cookie（expires=-1）导入后如果不给过期时间，重启就没了；
-        // 统一给 30 天，保证"导一次就能一直用"
-        expirationDate: c.expires && c.expires > 0 ? Math.round(c.expires) : Math.round(Date.now() / 1000 + 30 * 86400),
-      });
-      ok++;
-    } catch (e) { mlog('cookie set failed: ' + (e && e.message)); }
+function showHostLogin(entry) {
+  if (!entry.loginWin || entry.loginWin.isDestroyed()) {
+    const lw = new BaseWindow({
+      width: 1000,
+      height: 720,
+      show: false,
+      frame: false,
+      hasShadow: false,
+      resizable: false,
+      movable: true,
+      skipTaskbar: true,
+      focusable: true,
+      backgroundColor: '#101720',
+      icon: windowIconPath(),
+      title: '小飞鱼 · 登录',
+      parent: win && !win.isDestroyed() ? win : undefined,
+    });
+    entry.loginWin = lw;
+    try { lw.setSkipTaskbar(true); } catch { /* ignore */ }
+    lw.on('closed', () => {
+      if (entry.loginWin !== lw) return;
+      entry.loginWin = null;
+      if (entry.attached === 'login') entry.attached = null;
+      if (entry.mode === 'login') entry.mode = 'hidden';
+      // 用户从系统界面把登录窗关掉时，把视图收回到主窗口隐藏区
+      try { if (entry.view && !entry.view.webContents.isDestroyed()) attachHostToMain(entry, false); } catch { /* ignore */ }
+    });
   }
-  try { await ses.flushStorageData(); } catch { /* ignore */ }
-  mlog('imported cookies: ' + ok + '/' + (list || []).length + ' -> ' + part);
-  return ok;
+  if (entry.attached !== 'login') {
+    detachHostView(entry);
+    entry.loginWin.contentView.addChildView(entry.view);
+    entry.attached = 'login';
+  }
+  entry.mode = 'login';
+  applyHostZoom(entry, 1);
+  try { entry.view.setVisible(true); } catch { /* ignore */ }
+  try { entry.loginWin.setBounds({ x: 120, y: 120, width: 1000, height: 720 }); } catch { /* ignore */ }
+  try { entry.view.setBounds({ x: 0, y: 0, width: 1000, height: 720 }); } catch { /* ignore */ }
+  try { entry.loginWin.show(); entry.loginWin.focus(); } catch { /* ignore */ }
 }
 
-function setHostVisible(platform, account, visible) {
-  const w = hosts.get(String(platform) + '-' + String(account || 'default'));
-  if (!w || w.isDestroyed()) return false;
-  if (visible) { w.show(); w.focus(); } else { w.hide(); }
+/** 按 platform-account 建/取宿主视图；visible=true 表示要切到可交互的登录/人工验证窗口 */
+function showEmbeddedHuman(entry) {
+  entry.mode = 'embed';
+  try { attachHostToMain(entry, true, true); } catch { /* ignore */ }
+  try { win.focus(); } catch { /* ignore */ }
+}
+
+function ensureHostWindow(platform, account, visible, embedded) {
+  const key = hostKey(platform, account);
+  let entry = hosts.get(key);
+  if (!entry) {
+    entry = createHostEntry(key);
+    hosts.set(key, entry);
+    mlog('host view created: ' + key + ' visible=' + !!visible);
+  }
+  if (visible) {
+    if (embedded && canEmbedHuman(platform)) showEmbeddedHuman(entry);
+    else showHostLogin(entry);
+  }
+  // visible=false 只保证视图存在；正在登录的窗口不会被后台 acquire 抢走
+  return entry.view;
+}
+
+function setHostVisible(platform, account, visible, embedded) {
+  const key = hostKey(platform, account);
+  const entry = hosts.get(key);
+  if (!entry) return false;
+  if (visible) {
+    if (embedded && canEmbedHuman(platform)) showEmbeddedHuman(entry);
+    else showHostLogin(entry);
+    return true;
+  }
+  entry.mode = 'hidden';
+  applyHostZoom(entry, 1);
+  destroyLoginWindow(entry);
+  attachHostToMain(entry, false);
   return true;
 }
 
 function destroyHosts() {
-  for (const w of hosts.values()) {
-    try { if (!w.isDestroyed()) w.destroy(); } catch { /* ignore */ }
+  for (const entry of hosts.values()) {
+    try { destroyLoginWindow(entry); } catch { /* ignore */ }
+    try { detachHostView(entry); } catch { /* ignore */ }
+    try {
+      const wc = entry.view && entry.view.webContents;
+      if (wc && !wc.isDestroyed()) wc.close();
+    } catch { /* ignore */ }
   }
   hosts.clear();
 }
@@ -641,7 +914,65 @@ ipcMain.handle('cp:settings.set', (_e, patch) => {
 ipcMain.handle('cp:openPath', (_e, p) => shell.openPath(String(p)));
 ipcMain.handle('cp:copyText', (_e, text) => { clipboard.writeText(String(text || '')); return true; });
 
-ipcMain.handle('cp:importCookies', (_e, { platform, account, cookies }) => importCookies(platform, account, cookies));
+
+/** 诊断用：看看内置浏览器宿主的模式与矩形（embed 时是主窗口内坐标） */
+ipcMain.handle('cp:hostInfo', () => {
+  const out = [];
+  for (const [key, entry] of hosts) {
+    const view = entry && entry.view;
+    if (!view || !view.webContents || view.webContents.isDestroyed()) continue;
+    let visible = false;
+    let bounds = { x: 0, y: 0, width: 0, height: 0 };
+    try { visible = view.getVisible(); } catch { /* ignore */ }
+    try { bounds = view.getBounds(); } catch { /* ignore */ }
+    out.push({
+      key, visible, bounds, mode: entry.mode, attached: entry.attached,
+      loginVisible: entry.loginWin ? entry.loginWin.isVisible() : false,
+    });
+  }
+  return out;
+});
+
+/** 把宿主视图嵌到主窗口里的视频片位置；rect 是相对主窗口内容区的 CSS 像素矩形，null 表示隐藏 */
+ipcMain.handle('cp:hostBounds', (_e, { platform, account, rect }) => {
+  const entry = hosts.get(hostKey(platform, account));
+  if (!entry || !entry.view) return false;
+  // 需要人工验证/重新登录时，登录窗口优先；渲染进程的轮询不能把视图抢回视频片
+  if (entry.mode === 'login') return true;
+  // 模态弹窗打开期间，即使渲染层还在轮询视频片矩形，也不能把内嵌视图重新显示出来。
+  if (hostsSuppressedForModal && rect) return true;
+  if (!win || win.isDestroyed()) return false;
+  if (!rect || !rect.width || !rect.height) {
+    entry.mode = 'hidden';
+    applyHostZoom(entry, 1);
+    destroyLoginWindow(entry);
+    attachHostToMain(entry, false);
+    return true;
+  }
+  try {
+    const bringToFront = entry.attached !== 'main' || !entry.view.getVisible();
+    if (!ensureHostInMain(entry, bringToFront)) return false;
+    entry.mode = 'embed';
+    let x = Math.max(0, Math.round(rect.x));
+    let y = Math.max(0, Math.round(rect.y));
+    let width = Math.max(2, Math.round(rect.width));
+    let height = Math.max(2, Math.round(rect.height));
+    // 子视图超出父窗口的坐标不会带来额外画面，限制在内容区内可以避免黑边/残影。
+    try {
+      const [cw, ch] = win.getContentSize();
+      if (cw > 0 && ch > 0) {
+        x = Math.min(x, Math.max(0, cw - 2));
+        y = Math.min(y, Math.max(0, ch - 2));
+        width = Math.min(width, Math.max(2, cw - x));
+        height = Math.min(height, Math.max(2, ch - y));
+      }
+    } catch { /* ignore */ }
+    entry.view.setBounds({ x, y, width, height });
+    applyHostZoom(entry, width / HOST_LOGICAL_WIDTH);
+    entry.view.setVisible(true);
+    return true;
+  } catch (e) { mlog('hostBounds failed: ' + e); return false; }
+});
 
 // 窗口右上角那三个系统按钮的配色，跟着主题走
 ipcMain.handle('cp:titlebar', (_e, opts) => {
@@ -677,19 +1008,6 @@ function updateSleepBlocker(running) {
 
 /* ---------------- 诊断信息导出 ---------------- */
 
-function chromeVersionOf(exe) {
-  if (!exe) return null;
-  try {
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      "(Get-Item '" + String(exe).replace(/'/g, "''") + "').VersionInfo.ProductVersion"], {
-      encoding: 'utf8', windowsHide: true, timeout: 15000,
-    });
-    return out.trim() || null;
-  } catch {
-    return null;
-  }
-}
-
 ipcMain.handle('cp:exportLogs', async () => {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const tmpRoot = path.join(os.tmpdir(), 'cp-diag-' + Date.now());
@@ -710,17 +1028,13 @@ ipcMain.handle('cp:exportLogs', async () => {
     try { info = await callCore('app.info', {}); } catch { /* core 没起来也要能导出 */ }
     try { taskState = await callCore('task.state', {}); } catch { /* ignore */ }
 
-    const browser = info && info.browser ? info.browser : null;
     const system = {
       appVersion: app.getVersion(),
       electron: process.versions.electron,
       platform: process.platform,
       arch: process.arch,
       osRelease: os.release(),
-      chromePath: browser ? browser.path : null,
-      chromeVersion: chromeVersionOf(browser ? browser.path : null),
-      browserSource: browser ? browser.source : null,
-      bundled: browser ? !!browser.bundled : null,
+      browser: 'electron-builtin',
       dataDir: userData,
       taskState: taskState ? taskState.state : null,
       lastError: taskState ? (taskState.error || null) : null,
@@ -801,6 +1115,8 @@ if (!gotLock) {
 }
 
 app.whenReady().then(() => {
+  // 第二个实例没有拿到单实例锁：直接退出，不创建 core，也不创建窗口
+  if (!gotLock) return;
   loadSettings();
   startCore();
   createWindow();

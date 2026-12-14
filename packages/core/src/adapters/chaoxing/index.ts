@@ -68,7 +68,7 @@ function extractCourses(): RawCourse[] {
       name = flat
         .replace(/移动到/g, '')
         .replace(/开课时间[：:][^ ]*/g, '')
-        .replace(/^[\s\S]*?某大学\s*/, '')
+        .replace(/^[\s\S]*?(?:大学|学院)(?:[\s\-_:：·|]+|$)/, '')
         .trim();
     }
 

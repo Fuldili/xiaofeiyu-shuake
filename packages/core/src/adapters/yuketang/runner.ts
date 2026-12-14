@@ -10,6 +10,19 @@ import {
   type HeartbeatItem,
 } from './heartbeat';
 
+async function assertYuketangUsable(page: Page): Promise<void> {
+  let url = '';
+  try { url = page.url(); } catch { /* ignore */ }
+  if (/\/web\?|passport|sso\.yuketang|\/login/i.test(url)) {
+    throw new CoreError('CAPTCHA', '雨课堂需要重新扫码登录', '请在弹出的内置浏览器窗口里完成');
+  }
+  let text = '';
+  try { text = await page.locator('body').innerText({ timeout: 1500 }); } catch { /* ignore */ }
+  if (/拖动滑块|滑块验证|安全验证|请完成验证|人机验证|操作异常|请输入验证码/.test(text.slice(0, 3000))) {
+    throw new CoreError('CAPTCHA', '雨课堂当前页面需要人工验证', '请在弹出的内置浏览器窗口里完成');
+  }
+}
+
 /* ============================ 类型 ============================ */
 
 export interface YuketangCourse {
@@ -97,10 +110,14 @@ export async function fetchChapter(session: BrowserSession, course: YuketangCour
     page.on('response', onRes as any);
 
     await page.goto(scoreUrl(course), { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => { });
-    for (let i = 0; i < 25 && !(chapter && schedule); i++) await sleep(1000);
+    for (let i = 0; i < 25 && !(chapter && schedule); i++) {
+      if (page.isClosed()) throw new CoreError('NO_BROWSER', '雨课堂页面已关闭，正在重建浏览器');
+      await sleep(1000);
+    }
     page.off('response', onRes as any);
 
     if (!chapter) {
+      await assertYuketangUsable(page);
       throw new CoreError('PLATFORM', '没拉到雨课堂课程树', '可能是登录态失效，重新扫码试试');
     }
 
@@ -137,7 +154,7 @@ export async function fetchChapter(session: BrowserSession, course: YuketangCour
       pending,
     };
   } finally {
-    await page.close().catch(() => { });
+    await session.releasePage(page);
   }
 }
 
@@ -182,6 +199,7 @@ async function captureTemplate(
   emit: (l: 'info' | 'warn' | 'error', m: string) => void,
   signal?: AbortSignal,
 ): Promise<{ tpl: HeartbeatItem | null; duration: number }> {
+  if (page.isClosed()) throw new CoreError('NO_BROWSER', '雨课堂页面已关闭，正在重建浏览器');
   // 监听必须在导航之前挂上：模板心跳是页面加载后自己发的
   const col = attachCollector(page);
   try {
@@ -204,6 +222,7 @@ async function captureTemplate(
     const tplStart = Date.now();
     for (let i = 0; i < 24; i++) {
       if (signal?.aborted) return { tpl: null, duration };
+      if (page.isClosed()) throw new CoreError('NO_BROWSER', '雨课堂页面已关闭，正在重建浏览器');
       tpl = pickTemplate(col.items, leaf.id);
       duration = await readDuration(page);
       if (tpl && duration > 0) return { tpl, duration };
@@ -220,6 +239,7 @@ async function captureTemplate(
       await sleep(1000);
     }
     emit('warn', '    戳播放 ' + poked + ' 次仍未拿到模板');
+    if (page.isClosed()) throw new CoreError('NO_BROWSER', '雨课堂页面已关闭，正在重建浏览器');
     return { tpl, duration };
   } finally {
     col.stop();
@@ -262,6 +282,7 @@ export async function runCourse(
       const { tpl, duration } = await captureTemplate(page, videoUrl(course, leaf), leaf, emit, opts.signal);
 
       if (!tpl) {
+        await assertYuketangUsable(page);
         emit('warn', '  等不到心跳模板，跳过');
         failed++;
         opts.onNodeFinished?.(leaf, false, 'no-template');
@@ -306,7 +327,7 @@ export async function runCourse(
       await sleep(lo + Math.random() * Math.max(0, hi - lo));
     }
   } finally {
-    await page.close().catch(() => { });
+    await session.releasePage(page);
   }
 
   return { total: todo.length, done, failed, skipped: 0, finished: !opts.signal?.aborted };

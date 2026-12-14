@@ -42,7 +42,7 @@ async function cmdDoctor(): Promise<void> {
   console.log('core       ' + info.version);
   console.log('node       ' + info.node);
   console.log('data dir   ' + info.dataDir);
-  console.log('browser    ' + (info.browser ? info.browser.kind + '  ' + info.browser.path + '  (' + info.browser.source + ')' : '未找到'));
+  console.log('browser    内置 Chromium（Electron 宿主窗口）');
   console.log('platforms  ' + info.platforms.join(', '));
 }
 
@@ -71,7 +71,7 @@ async function cmdLogin(platform: string): Promise<void> {
 async function cmdStates(): Promise<void> {
   const states = await service.getStates();
   for (const s of states) {
-    console.log(s.platform + '  ' + (s.loggedIn ? 'chrome 运行中' : '未启动') + '  缓存 ' +
+    console.log(s.platform + '  ' + (s.loggedIn ? '已登录' : '未登录') + '  缓存 ' +
       (s.catalog ? s.catalog.courses.length + ' 门 / ' + s.catalogAt : '无'));
   }
 }

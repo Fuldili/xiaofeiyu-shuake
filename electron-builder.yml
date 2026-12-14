@@ -29,10 +29,6 @@ files:
   - node_modules/**/*
 
 extraResources:
-  - from: vendor/browser
-    to: browser
-    filter:
-      - "**/*"
   - from: packages/desktop/build
     to: build
     filter:

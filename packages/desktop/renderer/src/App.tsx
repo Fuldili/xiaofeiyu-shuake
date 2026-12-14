@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type {
   AppInfo, Catalog, CourseRef, LogLine, PlatformId, PlatformState,
-  RpcEvent, RunState, TaskLogEvent, TaskPlanEvent, TaskProgressEvent,
+  RpcEvent, RunState, TaskLogEvent, TaskPlanEvent, TaskProgressEvent, UpdateInfo,
 } from '@cp/shared';
-import { bridge, call, type AppSettings } from './bridge';
+import { bridge, call, type AppSettings, type UpdateProgress } from './bridge';
 import { DEFAULT_THEME, applyTheme, injectCustomCss, mergeTheme, type Theme } from './theme';
 import logoGif from './assets/logo.gif';
 import logoStatic from './assets/logo-static.png';
@@ -19,14 +19,16 @@ const DEFAULT_SETTINGS: AppSettings = {
   faceCapture: 'skip',
   rateMode: 'auto',
   nodeGapSec: 3,
-  browserProxy: 'direct',
-  browserEngine: 'electron',
   preventSleep: true,
   autoUpdate: false,
   conflictWarning: true,
   showDisclaimer: false,
   videoPane: true,
 };
+
+/** 学习通可选倍速：自动 + 常规档位 + 几个更保守的低速保险档（雨课堂不使用这些档位） */
+const CHAOXING_RATE_PRESETS: number[] = [0.75, 1, 1.5, 2, 4, 8, 16];
+const cxRateLabel = (n: number) => n + 'x' + (n === 0.75 || n === 1.5 ? ' 保险' : '');
 import { UI_PLATFORMS, uiPlatform } from './platforms';
 
 type PageId = PlatformId | 'settings' | 'disclaimer' | 'support' | 'community' | 'about';
@@ -36,6 +38,13 @@ const GITHUB_URL = 'https://github.com/Fuldili/xiaofeiyu-shuake';
 interface Toast {
   kind: 'info' | 'error';
   text: string;
+}
+
+type UpdatePhase = 'idle' | 'downloading' | 'verifying' | 'extracting' | 'installing' | 'error';
+interface UpdateModalState {
+  info: UpdateInfo | null;
+  error?: string;
+  fallbackUrl: string;
 }
 
 interface EstimateState {
@@ -107,6 +116,7 @@ function CourseRow(props: { course: CourseRef; checked: boolean; onToggle: (id: 
 /* ---------------- 刷课面板 ---------------- */
 
 interface RunPanelProps {
+  platform: PlatformId;
   selectedCount: number;
   estimate: EstimateState | null;
   estimating: boolean;
@@ -115,6 +125,8 @@ interface RunPanelProps {
   error?: string;
   logs: TaskLogEvent[];
   busy: boolean;
+  rateMode: AppSettings['rateMode'];
+  onRateMode: (v: AppSettings['rateMode']) => void;
   onStart: () => void;
   onPause: () => void;
   onResume: () => void;
@@ -122,7 +134,7 @@ interface RunPanelProps {
 }
 
 function RunPanel(props: RunPanelProps) {
-  const { selectedCount, estimate, estimating, state, progress, error, logs, busy } = props;
+  const { platform, selectedCount, estimate, estimating, state, progress, error, logs, busy, rateMode, onRateMode } = props;
   const [open, setOpen] = useState(true);
   const [onlyError, setOnlyError] = useState(false);
   const [pinned, setPinned] = useState(true);
@@ -174,6 +186,20 @@ function RunPanel(props: RunPanelProps) {
           )}
         </div>
         <div className="run__actions">
+          {platform === 'chaoxing' ? (
+            <select
+              className="select run__rate"
+              value={String(rateMode)}
+              disabled={!idleish || busy}
+              title="学习通开始刷课时的初始倍速（雨课堂不使用倍速）"
+              onChange={(e) => onRateMode(e.target.value === 'auto' ? 'auto' : Number(e.target.value))}
+            >
+              <option value="auto">自动最高</option>
+              {CHAOXING_RATE_PRESETS.map(n => <option key={n} value={String(n)}>{cxRateLabel(n)}</option>)}
+              {typeof rateMode === 'number' && !CHAOXING_RATE_PRESETS.includes(rateMode)
+                ? <option value={String(rateMode)}>{rateMode}x 自定义</option> : null}
+            </select>
+          ) : null}
           {idleish ? (
             <button
               className="btn btn--primary"
@@ -354,6 +380,35 @@ function Sidebar(props: {
   );
 }
 
+interface EstimateApiCourse { courseId: string; done: number; total: number; todo: number }
+interface EstimateApiResult { totalSec: number; courses: EstimateApiCourse[]; skipped?: boolean }
+
+/** 每个平台独立的时长分析：切换平台不取消后台请求，结果回来时写回对应平台。 */
+function usePlatformEstimate(
+  platform: PlatformId,
+  courseIds: string[],
+  blocked: boolean,
+  onStart: (platform: PlatformId) => void,
+  onDone: (platform: PlatformId, result: EstimateApiResult) => void,
+  onClear: (platform: PlatformId) => void,
+) {
+  const seqRef = useRef(0);
+  const idsRef = useRef(courseIds);
+  idsRef.current = courseIds;
+  const key = [...courseIds].sort().join(',');
+  useEffect(() => {
+    const seq = ++seqRef.current;
+    if (!key || blocked) { onClear(platform); return; }
+    onStart(platform);
+    const timer = window.setTimeout(() => {
+      void call<EstimateApiResult>('task.estimate', { platform, courseIds: idsRef.current })
+        .then((r) => { if (seqRef.current === seq) onDone(platform, r); })
+        .catch(() => { if (seqRef.current === seq) onClear(platform); });
+    }, 900);
+    return () => { window.clearTimeout(timer); };
+  }, [platform, key, blocked, onStart, onDone, onClear]);
+}
+
 /* ---------------- 平台页 ---------------- */
 
 function PlatformView(props: {
@@ -370,9 +425,8 @@ function PlatformView(props: {
   run: RunPanelProps | null;
   scan: Record<string, ScanProgress>;
   onSyncAll: () => void;
-  engine: 'chrome' | 'electron';
 }) {
-  const { platform, state, catalog, selected, busy, onToggle, onToggleAll, onRefresh, onLogin, onOpenAccounts, run, scan, onSyncAll, engine } = props;
+  const { platform, state, catalog, selected, busy, onToggle, onToggleAll, onRefresh, onLogin, onOpenAccounts, run, scan, onSyncAll } = props;
   const courses = (catalog ? catalog.courses : []).map(c => {
     // estimate 回来的是 courseid，课程 id 是 "courseid:clazzid"，别拿错了
     const s = scan[c.ref.courseid] || scan[c.id];
@@ -391,11 +445,9 @@ function PlatformView(props: {
           <span className="header__hint">{platform.hint}</span>
         </div>
         <div className="header__actions">
-          {engine === 'electron' ? (
-            <span className="header__hint" title="内置浏览器和系统 Chrome 的登录态不互通">
-              内置浏览器 · {state && state.loggedIn ? '已登' : '需单独登录一次'}
-            </span>
-          ) : null}
+          <span className="header__hint" title="浏览器内核随软件自带，登录态只保存在本机">
+            内置浏览器 · {state && state.loggedIn ? '已登录' : '需单独登录一次'}
+          </span>
           {state && state.loggedIn ? <span className="header__auth">已登录 {state.account || ''}</span> : null}
           {state && state.loggedIn ? (
             <button className="btn" onClick={onOpenAccounts}>切换账号</button>
@@ -483,16 +535,25 @@ function fmtTime(sec: number): string {
   return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
 }
 
+function fmtBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '-';
+  if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  if (n >= 1024) return Math.round(n / 1024) + ' KB';
+  return n + ' B';
+}
+
 interface TaskViewProps {
   platform: PlatformId;
+  account: string;
   state: RunState;
   progress: TaskProgressEvent | null;
   plan: TaskPlanEvent | null;
   nodeStates: Record<string, { ok: boolean; reason?: string }>;
-  frame: string | null;
   humanHint: string | null;
   showVideo: boolean;
   onToggleVideo: () => void;
+  fullscreen: boolean;
+  onToggleFullscreen: () => void;
   error: string | null;
   logs: TaskLogEvent[];
   courseProgress: ScanProgress | null;
@@ -505,7 +566,48 @@ interface TaskViewProps {
 
 /** 刷课台：开始刷课后主区切到这里，实时显示在刷什么、刷到哪 */
 function TaskView(props: TaskViewProps) {
-  const { platform, state, progress, plan, nodeStates, frame, humanHint, showVideo, onToggleVideo, error, logs, courseProgress, busy } = props;
+  const { platform, account, state, progress, plan, nodeStates, humanHint, showVideo, onToggleVideo, fullscreen, onToggleFullscreen, error, logs, courseProgress, busy } = props;
+  const paneRef = useRef<HTMLDivElement | null>(null);
+
+  // 内置浏览器宿主已经由主进程嵌在主窗口里；这里只同步视频片相对主窗口的矩形。
+  // 不再用 window.screenX/screenY——内嵌视图的坐标原点是主窗口内容区左上角。
+  useEffect(() => {
+    const sync = () => {
+      const el = paneRef.current;
+      if (!el || !bridge?.hostBounds) return;
+      const alive = state === 'running' || state === 'paused';
+      if (!showVideo || !alive) { void bridge.hostBounds({ platform, account, rect: null }); return; }
+      const r = el.getBoundingClientRect();
+      if (r.width < 40 || r.height < 40) { void bridge.hostBounds({ platform, account, rect: null }); return; }
+      // 视频片所在的 .task 是滚动容器；宿主视图是主窗口子视图，不会跟着 DOM 被裁剪。
+      // 打开日志并往下滚时视频片会滚出可视区，此时必须收起视图，否则它会浮在日志/顶部区域上面。
+      const scroller = el.closest('.task') as HTMLElement | null;
+      const scRect = scroller ? scroller.getBoundingClientRect() : null;
+      const fullyVisible = !scRect
+        || (r.top >= scRect.top - 2 && r.bottom <= scRect.bottom + 2
+          && r.left >= scRect.left - 2 && r.right <= scRect.right + 2);
+      if (!fullyVisible || r.top < -2 || r.left < -2 || r.bottom > window.innerHeight + 2 || r.right > window.innerWidth + 2) {
+        void bridge.hostBounds({ platform, account, rect: null }); return;
+      }
+      void bridge.hostBounds({
+        platform,
+        account,
+        rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+      });
+    };
+    sync();
+    const id = window.setInterval(sync, 250);
+    window.addEventListener('resize', sync);
+    // 主区域滚动时视频片的位置会变，跟着刷新，避免内嵌视图错位/滞留在原处
+    const scroller = paneRef.current?.closest('.task') as HTMLElement | null;
+    scroller?.addEventListener('scroll', sync, { passive: true });
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('resize', sync);
+      scroller?.removeEventListener('scroll', sync);
+      void bridge?.hostBounds?.({ platform, account, rect: null });
+    };
+  }, [platform, account, showVideo, state]);
   const nodes = plan ? plan.nodes : [];
   const activeIdx = progress ? progress.done : 0;
   const [showLogs, setShowLogs] = useState(false);
@@ -520,6 +622,19 @@ function TaskView(props: TaskViewProps) {
   const planDone = progress ? progress.done : 0;
   const planTotal = progress ? progress.total : 0;
   const planPct = planTotal > 0 ? Math.round((planDone / planTotal) * 100) : 0;
+  // 当前课程：新事件带 courseDone/courseTotal/coursePlan*；老事件回退到选课扫描缓存
+  const courseDone = progress && typeof progress.courseDone === 'number' ? progress.courseDone : (courseProgress ? courseProgress.done : null);
+  const courseTotal = progress && typeof progress.courseTotal === 'number' ? progress.courseTotal : (courseProgress ? courseProgress.total : null);
+  const hasCourseProgress = courseDone !== null && courseTotal !== null && courseTotal > 0;
+  const coursePct = hasCourseProgress ? Math.round((courseDone! / courseTotal!) * 100) : 0;
+  const coursePlanDone = progress && typeof progress.coursePlanDone === 'number' ? progress.coursePlanDone : 0;
+  const coursePlanTotal = progress && typeof progress.coursePlanTotal === 'number' ? progress.coursePlanTotal : 0;
+  const courseMulti = !!progress && (progress.courseCount || 0) > 1 && progress.courseIndex !== undefined;
+  const courseTag = courseMulti ? (progress!.courseIndex! + 1) + '/' + progress!.courseCount + ' · ' : '';
+  const courseTitle = progress && progress.courseName ? courseTag + progress.courseName : '';
+  const headerProgress = courseTitle
+    + (hasCourseProgress ? ' · 本门课 ' + courseDone + '/' + courseTotal + '（' + coursePct + '%）' : '')
+    + (coursePlanTotal > 0 ? ' · 本课本次 ' + coursePlanDone + '/' + coursePlanTotal : '');
 
   const stateText = running ? '刷课中' : paused ? '已暂停' : stopping ? '正在停止…' : state === 'done' ? '已完成' : state === 'failed' ? '出错了' : '准备中';
 
@@ -529,14 +644,19 @@ function TaskView(props: TaskViewProps) {
         <div className="header__title">
           <span className="header__dot" style={{ background: p ? p.accent : undefined }} />
           {p ? p.name : platform} · {stateText}
-          {progress && progress.courseName ? <span className="header__hint">{progress.courseName}</span> : null}
+          {headerProgress ? <span className="header__hint" title={headerProgress}>{headerProgress}</span> : null}
         </div>
         <div className="header__actions">
+          {showVideo ? (
+            <button className="btn" onClick={onToggleFullscreen} title="刷课台内全屏，同时收起侧边栏">
+              {fullscreen ? '退出全屏' : '全屏'}
+            </button>
+          ) : null}
           {finished ? <button className="btn" onClick={props.onBack}>返回选课</button> : null}
         </div>
       </header>
 
-      <div className="content task">
+      <div className={'content task' + (fullscreen ? ' task--fullscreen' : '')}>
         <div className="task__grid">
           <div className="task__list">
             <div className="task__label">知识点（{nodes.length}）</div>
@@ -574,12 +694,11 @@ function TaskView(props: TaskViewProps) {
           </div>
           <div className="task__node">{progress && progress.current ? progress.current : '准备中…'}</div>
           {showVideo ? (
-            <div className="task__video-card">
-              {frame ? (
-                <img className="task__frame" src={frame} alt="" />
-              ) : (
-                <div className="task__frame task__frame--empty">等待画面…</div>
-              )}
+            <div className="task__video-card" ref={paneRef}>
+              <div className="task__frame task__frame--empty" />
+              {fullscreen && humanHint ? (
+                <div className="task__fullscreen-hint">请在内置浏览器窗口完成验证，处理完成后会自动缩小并继续</div>
+              ) : null}
               {progress && progress.video ? (
                 <div className="task__video-bar">
                   <div className="task__video-fill" style={{ width: (progress.video.duration > 0 ? Math.min(100, (progress.video.currentTime / progress.video.duration) * 100) : 0) + '%' }} />
@@ -613,14 +732,15 @@ function TaskView(props: TaskViewProps) {
             </div>
           </div>
           <div className="task__stat">
-            <div className="task__label">本门课</div>
+            <div className="task__label task__label--course" title={courseTitle || undefined}>本门课{courseTitle ? ' · ' + courseTitle : ''}</div>
             <div className="task__big">
-              {courseProgress ? courseProgress.done : '-'}<span className="task__of">/{courseProgress ? courseProgress.total : '-'}</span>
+              {hasCourseProgress ? courseDone : '-'}<span className="task__of">/{hasCourseProgress ? courseTotal : '-'}</span>
             </div>
             <div className="task__note dim">
-              {courseProgress && courseProgress.total > 0
-                ? Math.round((courseProgress.done / courseProgress.total) * 100) + '% 已拿下'
+              {hasCourseProgress
+                ? coursePct + '% 已拿下'
                 : '还没扫到这门课的进度'}
+              {coursePlanTotal > 0 ? ' · 本课本次 ' + coursePlanDone + '/' + coursePlanTotal : ''}
             </div>
           </div>
           <div className="task__stat">
@@ -663,8 +783,10 @@ function TaskView(props: TaskViewProps) {
 
       <div className="task__footer">
         <div className="task__footer-info">
-          {progress && progress.courseName ? progress.courseName : ''}
-          {planTotal > 0 ? ' · 本次 ' + planDone + '/' + planTotal : ''}
+          {courseTitle}
+          {hasCourseProgress ? ' · 本门课 ' + courseDone + '/' + courseTotal + '（' + coursePct + '%）' : ''}
+          {coursePlanTotal > 0 ? ' · 本课本次 ' + coursePlanDone + '/' + coursePlanTotal : ''}
+          {planTotal > 0 ? ' · 总进度 ' + planDone + '/' + planTotal : ''}
         </div>
         <div className="task__footer-actions">
           {finished ? (
@@ -736,11 +858,9 @@ function SettingsView(props: {
   theme: Theme;
   onTheme: (patch: Partial<Theme>) => void;
   onResetTheme: () => void;
-  onRecheckBrowser: () => void;
-  onImportCookies: () => void;
   onCheckUpdate: () => void;
 }) {
-  const { info, onExportLogs, loggedIn, onLogout, settings, onSetting, theme, onTheme, onResetTheme, onRecheckBrowser, onImportCookies, onCheckUpdate } = props;
+  const { info, onExportLogs, loggedIn, onLogout, settings, onSetting, theme, onTheme, onResetTheme, onCheckUpdate } = props;
   return (
     <>
       <header className="header"><div className="header__title">小肥鱼刷课 · 设置</div></header>
@@ -799,7 +919,7 @@ function SettingsView(props: {
                 />
                 显示当前播放画面
               </label>
-              <span className="dim" style={{ marginLeft: 10 }}>每 4 秒截一张，关掉能省点内存</span>
+              <span className="dim" style={{ marginLeft: 10 }}>在刷课台里直接看到内置浏览器的实时画面</span>
             </span>
           </div>
           <div className="row">
@@ -858,23 +978,15 @@ function SettingsView(props: {
           <div className="row">
             <span className="row__k">自动更新</span>
             <span className="row__v">
-              <span className="dim">暂未接入：没有更新服务器，做得不完整就不放开关。想更新就重新下载覆盖安装，数据目录不受影响</span>
-            </span>
-          </div>
-          <div className="row">
-            <span className="row__k">浏览器引擎</span>
-            <span className="row__v">
-              <select
-                className="select"
-                value={settings.browserEngine}
-                onChange={(e) => onSetting({ browserEngine: e.target.value as AppSettings['browserEngine'] })}
-              >
-                <option value="electron">内置浏览器（默认，免安装）</option>
-                <option value="chrome">系统 Chrome / Edge（需本机已安装）</option>
-              </select>
-              <span className="dim" style={{ marginLeft: 10 }}>
-                内置引擎不依赖系统浏览器；切换后需要重启应用，登录态可用下面的「登录态迁移」带过去
-              </span>
+              <label className="switchline">
+                <input
+                  type="checkbox"
+                  checked={settings.autoUpdate}
+                  onChange={(e) => onSetting({ autoUpdate: e.target.checked })}
+                />
+                启动时检查更新
+              </label>
+              <span className="dim" style={{ marginLeft: 10 }}>只检查版本并弹窗询问，是否下载由你决定；关闭后只能手动检查</span>
             </span>
           </div>
           <div className="row">
@@ -884,31 +996,6 @@ function SettingsView(props: {
               <span className="dim" style={{ marginLeft: 10 }}>
                 当前 v{info ? info.version : '-'} · 最新版在 GitHub Releases
               </span>
-            </span>
-          </div>
-          <div className="row">
-            <span className="row__k">登录态迁移</span>
-            <span className="row__v">
-              <button className="btn" onClick={onImportCookies}>
-                把系统浏览器的登录态导入内置浏览器
-              </button>
-              <span className="dim" style={{ marginLeft: 10 }}>
-                切到内置浏览器后点一次，就不用重新扫码
-              </span>
-            </span>
-          </div>
-          <div className="row">
-            <span className="row__k">刷课网络</span>
-            <span className="row__v">
-              <select
-                className="select"
-                value={settings.browserProxy}
-                onChange={(e) => onSetting({ browserProxy: e.target.value as AppSettings['browserProxy'] })}
-              >
-                <option value="direct">直连（推荐，不走系统代理）</option>
-                <option value="system">跟随系统代理</option>
-              </select>
-              <span className="dim" style={{ marginLeft: 10 }}>只影响刷课用的浏览器，不动你日常 Chrome 和系统设置</span>
             </span>
           </div>
           <div className="row">
@@ -951,31 +1038,38 @@ function SettingsView(props: {
             <span className="row__v">
               <select
                 className="select"
-                value={settings.rateMode === 'auto' ? 'auto' : 'custom'}
+                value={settings.rateMode === 'auto' ? 'auto'
+                  : (typeof settings.rateMode === 'number' && CHAOXING_RATE_PRESETS.includes(settings.rateMode))
+                    ? String(settings.rateMode) : 'custom'}
                 onChange={(e) => {
-                  onSetting({ rateMode: e.target.value === 'auto' ? 'auto' : 16 });
+                  const v = e.target.value;
+                  if (v === 'auto') onSetting({ rateMode: 'auto' });
+                  else if (v === 'custom') onSetting({ rateMode: 12 });
+                  else onSetting({ rateMode: Number(v) });
                 }}
               >
                 <option value="auto">自动（最高 16x）</option>
+                {CHAOXING_RATE_PRESETS.map(n => <option key={n} value={String(n)}>{cxRateLabel(n)}</option>)}
                 <option value="custom">自定义最高速度</option>
               </select>
-              {settings.rateMode !== 'auto' ? (
+              {settings.rateMode !== 'auto' && !CHAOXING_RATE_PRESETS.includes(settings.rateMode) ? (
                 <input
                   type="number"
                   className="slider-num"
                   style={{ marginLeft: 8 }}
-                  min={1}
+                  min={0.5}
                   max={16}
+                  step={0.05}
                   value={settings.rateMode}
                   onChange={(e) => {
                     const n = Number(e.target.value);
-                    if (!Number.isFinite(n) || n < 1) return;
-                    onSetting({ rateMode: Math.min(16, Math.round(n)) });
+                    if (!Number.isFinite(n) || n < 0.5) return;
+                    onSetting({ rateMode: Math.min(16, Math.round(n * 100) / 100) });
                   }}
                 />
               ) : null}
               <span className="dim" style={{ marginLeft: 10 }}>
-                这个值只是上限：任务点没被认可时，会先压到 2x、再不行压到 1x
+                这个值只是上限：任务点没被认可时，会先压到 2x、再不行压到 1x；0.75x / 1.5x 是更保守的手动保险档
               </span>
             </span>
           </div>
@@ -983,6 +1077,10 @@ function SettingsView(props: {
 
         <div className="panel">
           <div className="panel__title">雨课堂</div>
+          <div className="row">
+            <span className="row__k">倍速</span>
+            <span className="row__v dim">保持原心跳方式，不使用学习通的倍速选择</span>
+          </div>
           <div className="row">
             <span className="row__k">说明</span>
             <span className="row__v dim">
@@ -1027,11 +1125,8 @@ function SettingsView(props: {
           <div className="row">
             <span className="row__k">浏览器</span>
             <span className="row__v">
-              {info && info.browser
-                ? info.browser.kind + ' · ' + info.browser.path
-                : '未安装 Chrome / Edge（用内置浏览器不受影响）'}
-              <button className="btn" style={{ marginLeft: 10 }} onClick={onRecheckBrowser}>重新检测</button>
-              <span className="dim" style={{ marginLeft: 8 }}>Chrome 或 Edge 都可以，Edge 是 Win10/11 自带</span>
+              内置浏览器 · Electron 自带 Chromium（免安装）
+              <span className="dim" style={{ marginLeft: 8 }}>登录与刷课共用，每个账号独立存储登录态</span>
             </span>
           </div>
           <div className="row"><span className="row__k">内核</span><span className="row__v">{info ? 'core ' + info.version + ' / ' + info.node : '-'}</span></div>
@@ -1061,8 +1156,8 @@ function SettingsView(props: {
         </div>
 
         <div className="panel panel--hint">
-          <p>登录用可见窗口，刷课用无窗口模式（任务栏不会有图标）。</p>
-          <p>换浏览器：把环境变量 <code>CP_CHROME_PATH</code> 指向 chrome.exe 或 msedge.exe 后重启。</p>
+          <p>登录和刷课都使用软件自带的内置浏览器，不需要另外安装 Chrome。</p>
+          <p>刷课时浏览器窗口贴在刷课台里；最小化或隐藏到托盘后，贴片会自动收起。</p>
           <p>换数据目录：设置 <code>CP_DATA_DIR</code>。</p>
         </div>
       </div>
@@ -1136,8 +1231,10 @@ export default function App() {
   const [runErrorByP, setRunErrorByP] = useState<Record<string, string | undefined>>({});
   const [runLogsByP, setRunLogsByP] = useState<Record<string, TaskLogEvent[]>>({});
   const [runBusyByP, setRunBusyByP] = useState<Record<string, boolean>>({});
-  const [frameByP, setFrameByP] = useState<Record<string, string>>({});
   const [humanByP, setHumanByP] = useState<Record<string, string>>({});
+  // 刷课台内全屏（只影响界面布局，不停用内置浏览器）；按平台记住手动开关，人工验证时自动进入
+  const [taskFullscreenByP, setTaskFullscreenByP] = useState<Record<string, boolean>>({});
+  const taskFsAutoRef = useRef<Record<string, boolean>>({});
 
   const runStateOf = useCallback((p: string): RunState => runStateByP[p] || 'idle', [runStateByP]);
   const anyRunning = Object.values(runStateByP).some(s => s === 'running' || s === 'paused' || s === 'stopping');
@@ -1156,10 +1253,12 @@ export default function App() {
   const [accountModal, setAccountModal] = useState(false);
   const [closeAsk, setCloseAsk] = useState(false);
   const [doneModal, setDoneModal] = useState<{ allDone: boolean; remaining?: number } | null>(null);
-  const [updateTip, setUpdateTip] = useState<{ latest: string; url: string } | null>(null);
+  const [updateModal, setUpdateModal] = useState<UpdateModalState | null>(null);
+  const [updatePhase, setUpdatePhase] = useState<UpdatePhase>('idle');
+  const [updatePercent, setUpdatePercent] = useState<number | null>(null);
+  const updateBusy = updatePhase === 'downloading' || updatePhase === 'verifying' || updatePhase === 'extracting' || updatePhase === 'installing';
 
   const [rememberClose, setRememberClose] = useState(false);
-  const [browserMissing, setBrowserMissing] = useState(false);
   const [themeInfo, setThemeInfo] = useState<{ theme: Theme; css: string }>({ theme: DEFAULT_THEME, css: '' });
 
   const reloadTheme = useCallback(async () => {
@@ -1216,23 +1315,105 @@ export default function App() {
     });
   }, []);
 
-  useEffect(() => {
-    // 启动后静默看一次新版，有就提示（不打扰、不自动下载）
-    const t = window.setTimeout(() => {
-      void (async () => {
-        try {
-          const u = await call<{ latest: string; hasUpdate: boolean; url: string }>('app.checkUpdate');
-          if (u.hasUpdate) setUpdateTip({ latest: u.latest, url: u.url });
-        } catch { /* 离线就算了 */ }
-      })();
-    }, 8000);
-    return () => window.clearTimeout(t);
+  const checkForUpdates = useCallback(async (manual: boolean) => {
+    if (manual) setToast({ kind: 'info', text: '正在检查更新…' });
+    try {
+      const u = await call<UpdateInfo>('app.checkUpdate');
+      if (u.hasUpdate) {
+        if (manual) setToast(null);
+        setUpdateModal({ info: u, fallbackUrl: u.url || GITHUB_URL + '/releases/latest' });
+        setUpdatePhase('idle');
+        setUpdatePercent(null);
+      } else if (manual) {
+        setToast({ kind: 'info', text: '已是最新版本 v' + u.current });
+      }
+    } catch (e) {
+      if (!manual) return;
+      setUpdateModal({
+        info: null,
+        error: (e as Error).message || '检查更新失败',
+        fallbackUrl: GITHUB_URL + '/releases/latest',
+      });
+      setUpdatePhase('idle');
+    }
   }, []);
+
+  useEffect(() => {
+    // 只有用户打开了「启动时检查更新」才在后台查版本；查到也只弹窗询问，绝不自动下载
+    if (!settings.autoUpdate) return;
+    const t = window.setTimeout(() => { void checkForUpdates(false); }, 6000);
+    return () => window.clearTimeout(t);
+  }, [settings.autoUpdate, checkForUpdates]);
+
+  useEffect(() => {
+    if (!bridge || !bridge.onUpdateProgress) return;
+    return bridge.onUpdateProgress((p: UpdateProgress) => {
+      if (p.phase === 'downloading') {
+        setUpdatePhase('downloading');
+        setUpdatePercent(typeof p.percent === 'number' ? p.percent : null);
+      } else if (p.phase === 'verifying') {
+        setUpdatePhase('verifying');
+        setUpdatePercent(100);
+      } else if (p.phase === 'extracting') {
+        setUpdatePhase('extracting');
+        setUpdatePercent(100);
+      } else if (p.phase === 'installing') {
+        setUpdatePhase('installing');
+        setUpdatePercent(100);
+      } else if (p.phase === 'error') {
+        setUpdatePhase('error');
+        setUpdateModal(prev => prev ? { ...prev, error: p.error || '更新下载失败' } : prev);
+      }
+    });
+  }, []);
+
+  const startUpdateInstall = useCallback(async () => {
+    const info = updateModal && updateModal.info;
+    const asset = info && info.asset;
+    if (!info || !asset || !bridge) return;
+    if (anyRunning) {
+      setUpdateModal(prev => prev ? { ...prev, error: '当前还有刷课任务在运行，请先暂停或终止任务再更新。' } : prev);
+      return;
+    }
+    setUpdateModal(prev => prev ? { ...prev, error: undefined } : prev);
+    setUpdatePhase('downloading');
+    setUpdatePercent(0);
+    try {
+      const dl = await bridge.updateDownload(asset);
+      if (!dl || !dl.ok || !dl.filePath) throw new Error((dl && dl.error) || '下载失败');
+      setUpdatePhase('installing');
+      setUpdatePercent(100);
+      const inst = await bridge.updateInstall({ filePath: dl.filePath, version: info.latest });
+      if (!inst || !inst.ok) throw new Error((inst && inst.error) || '安装失败');
+    } catch (e) {
+      setUpdatePhase('error');
+      setUpdateModal(prev => prev ? { ...prev, error: (e as Error).message } : prev);
+    }
+  }, [updateModal, anyRunning]);
 
   useEffect(() => {
     if (!bridge || !bridge.onCloseAsk) return;
     const off = bridge.onCloseAsk(() => setCloseAsk(true));
     return off;
+  }, []);
+
+  // 内嵌浏览器是主窗口的原生子视图，会盖在渲染层弹窗上方。
+  // 任意 .modal 弹窗出现时让主进程暂时收起视图，弹窗关闭后由宿主 bounds 轮询自然恢复。
+  useEffect(() => {
+    let last = false;
+    const sync = () => {
+      const open = !!document.querySelector('.modal');
+      if (open === last) return;
+      last = open;
+      bridge?.setHostsSuppressed?.(open);
+    };
+    const mo = new MutationObserver(sync);
+    mo.observe(document.body, { childList: true, subtree: true });
+    sync();
+    return () => {
+      mo.disconnect();
+      bridge?.setHostsSuppressed?.(false);
+    };
   }, []);
 
   useEffect(() => {
@@ -1265,7 +1446,6 @@ export default function App() {
         }
         const i = await call<AppInfo>('app.info');
         setInfo(i);
-        void call('config.browserProxy', { mode: (settings.browserProxy || 'direct') }).catch(() => { });
         const st = await call<PlatformState[]>('app.states');
         const map: Record<string, PlatformState> = {};
         for (const s of st) {
@@ -1346,11 +1526,7 @@ export default function App() {
       if (msg.event === 'task.human') {
         const d = msg.data as { platform: string; reason: string };
         setHumanByP(prev => ({ ...prev, [d.platform]: d.reason }));
-        return;
-      }
-      if (msg.event === 'task.frame') {
-        const d = msg.data as { platform: string; dataUrl: string };
-        setFrameByP(prev => ({ ...prev, [d.platform]: d.dataUrl }));
+        if (d.reason) setToast({ kind: 'info', text: (d.platform === 'yuketang' ? '雨课堂' : '学习通') + '需要你处理，已打开内置浏览器窗口' });
         return;
       }
       if (msg.event === 'task.node') {
@@ -1463,6 +1639,45 @@ export default function App() {
 
   const activePlatform: PlatformId | null = (page === 'chaoxing' || page === 'yuketang') ? page : null;
 
+  const taskShownForActive = (() => {
+    if (!activePlatform || dismissedByP[activePlatform]) return false;
+    const s = runStateByP[activePlatform] || 'idle';
+    return s === 'running' || s === 'paused' || s === 'stopping' || s === 'done' || s === 'failed';
+  })();
+  const taskFullscreenForActive = activePlatform ? taskShownForActive && !!taskFullscreenByP[activePlatform] : false;
+
+  // 人工验证出现时自动进入刷课台全屏；问题解决（humanHint 清空）后自动缩回原布局。
+  // 用户手动点开关时以手动值为准；手动进入的全屏在任务结束/返回选课后取消。
+  useEffect(() => {
+    if (!activePlatform) return;
+    const p = activePlatform;
+    const hasHuman = !!humanByP[p];
+    const wasAuto = !!taskFsAutoRef.current[p];
+    if (hasHuman && !wasAuto) {
+      taskFsAutoRef.current[p] = true;
+      setTaskFullscreenByP(prev => ({ ...prev, [p]: true }));
+    } else if (!hasHuman && wasAuto) {
+      taskFsAutoRef.current[p] = false;
+      setTaskFullscreenByP(prev => ({ ...prev, [p]: false }));
+    }
+  }, [activePlatform, humanByP]);
+
+  // 告诉主进程当前刷课台/页面，人工验证时主进程据此判断是内嵌全屏还是弹 1000×720 BaseWindow。
+  useEffect(() => {
+    bridge?.setActivePlatform?.(activePlatform);
+  }, [activePlatform]);
+
+  const toggleTaskFullscreen = useCallback((platform: PlatformId) => {
+    taskFsAutoRef.current[platform] = false;
+    setTaskFullscreenByP(prev => ({ ...prev, [platform]: !prev[platform] }));
+  }, []);
+
+  const closeTaskView = useCallback((platform: PlatformId) => {
+    taskFsAutoRef.current[platform] = false;
+    setTaskFullscreenByP(prev => ({ ...prev, [platform]: false }));
+    setDismissedByP(prev => ({ ...prev, [platform]: true }));
+  }, []);
+
   const selectedIdsOf = useCallback((platform: PlatformId): string[] => {
     const cat = catalogs[platform];
     const key = platform === 'chaoxing' ? 'courseid' : 'classroomId';
@@ -1478,46 +1693,33 @@ export default function App() {
     [activePlatform, selectedIdsOf],
   );
 
-  // 选中变化后算预计时长（防抖 900ms）
-  useEffect(() => {
-    if (!activePlatform) return;
-    const plat = activePlatform;
-    const stHere = runStateByP[plat] || 'idle';
-    if (!activeSelected.length || stHere === 'running' || stHere === 'paused' || stHere === 'stopping') {
-      setEstimateFor(plat, null);
-      setEstimatingFor(plat, false);
-      return;
+  // 每个平台各自分析选课预计时长：切到另一个平台不会丢掉已勾选平台的后台结果
+  const chaoxingSelected = useMemo(() => selectedIdsOf('chaoxing'), [selectedIdsOf]);
+  const yuketangSelected = useMemo(() => selectedIdsOf('yuketang'), [selectedIdsOf]);
+  const estimateStart = useCallback((platform: PlatformId) => {
+    setEstimateFor(platform, null);
+    setEstimatingFor(platform, true);
+  }, [setEstimateFor, setEstimatingFor]);
+  const estimateClear = useCallback((platform: PlatformId) => {
+    setEstimateFor(platform, null);
+    setEstimatingFor(platform, false);
+  }, [setEstimateFor, setEstimatingFor]);
+  const estimateDone = useCallback((platform: PlatformId, r: EstimateApiResult) => {
+    if (r.skipped) { setEstimateFor(platform, null); setEstimatingFor(platform, false); return; }
+    setEstimateFor(platform, { totalSec: r.totalSec, todo: (r.courses || []).reduce((s, c) => s + (c.todo || 0), 0) });
+    if (r.courses && r.courses.length) {
+      setScan(prev => {
+        const next = { ...prev };
+        for (const c of r.courses) next[c.courseId] = { done: c.done, total: c.total };
+        return next;
+      });
     }
-    let alive = true;
-    const timer = setTimeout(async () => {
-      setEstimatingFor(plat, true);
-      try {
-        const r = await call<{
-          totalSec: number;
-          courses: Array<{ courseId: string; done: number; total: number; todo: number }>;
-          skipped?: boolean;
-        }>('task.estimate', {
-          platform: activePlatform,
-          courseIds: activeSelected,
-        });
-        if (!alive) return;
-        if (r.skipped) { setEstimateFor(plat, null); return; }
-        setEstimateFor(plat, { totalSec: r.totalSec, todo: (r.courses || []).reduce((s, c) => s + (c.todo || 0), 0) });
-        if (r.courses && r.courses.length) {
-          setScan(prev => {
-            const next = { ...prev };
-            for (const c of r.courses) next[c.courseId] = { done: c.done, total: c.total };
-            return next;
-          });
-        }
-      } catch {
-        if (alive) setEstimateFor(plat, null);
-      } finally {
-        if (alive) setEstimatingFor(plat, false);
-      }
-    }, 900);
-    return () => { alive = false; clearTimeout(timer); };
-  }, [activePlatform, activeSelected, runStateByP, setEstimateFor, setEstimatingFor]);
+    setEstimatingFor(platform, false);
+  }, [setEstimateFor, setEstimatingFor]);
+  const cxBlocked = (() => { const s = runStateByP.chaoxing || 'idle'; return s === 'running' || s === 'paused' || s === 'stopping'; })();
+  const ykBlocked = (() => { const s = runStateByP.yuketang || 'idle'; return s === 'running' || s === 'paused' || s === 'stopping'; })();
+  usePlatformEstimate('chaoxing', chaoxingSelected, cxBlocked, estimateStart, estimateDone, estimateClear);
+  usePlatformEstimate('yuketang', yuketangSelected, ykBlocked, estimateStart, estimateDone, estimateClear);
 
   const startRun = useCallback(async () => {
     if (!activePlatform || !activeSelected.length) return;
@@ -1531,6 +1733,7 @@ export default function App() {
     const pid = activePlatform;
     setRunBusyByP(prev => ({ ...prev, [pid]: true }));
     setRunLogsByP(prev => ({ ...prev, [pid]: [] }));
+    setHumanByP(prev => ({ ...prev, [pid]: '' }));
     setRunProgressByP(prev => ({ ...prev, [pid]: null }));
     try {
       setDismissedByP(prev => ({ ...prev, [pid]: false }));
@@ -1552,11 +1755,6 @@ export default function App() {
       setRunBusyByP(prev => ({ ...prev, [pid]: false }));
     }
   }, [activePlatform, activeSelected, settings.faceCapture, settings.rateMode, settings.nodeGapSec]);
-
-  // 浏览器缺失检测：没有 Chrome / Edge 直接挡一层
-  useEffect(() => {
-    if (info && !info.browser) setBrowserMissing(true);
-  }, [info]);
 
   const pauseRun = useCallback(async (platform: PlatformId) => {
     try { await call('task.pause', { platform }); } catch (e) { setToast({ kind: 'error', text: (e as Error).message }); }
@@ -1591,6 +1789,7 @@ export default function App() {
   // 只有「当前平台就是任务所在平台」时才把任务状态/日志给面板，
   // 否则切到另一个平台会看到别人家的日志和进度
   const runProps: RunPanelProps | null = activePlatform ? {
+    platform: activePlatform,
     selectedCount: activeSelected.length,
     estimate: estimateByP[activePlatform] || null,
     estimating: !!estimatingByP[activePlatform],
@@ -1599,6 +1798,8 @@ export default function App() {
     error: runErrorByP[activePlatform],
     logs: runLogsByP[activePlatform] || [],
     busy: !!runBusyByP[activePlatform],
+    rateMode: settings.rateMode,
+    onRateMode: (v) => void updateSetting({ rateMode: v }),
     onStart: () => void startRun(),
     onPause: () => void pauseRun(activePlatform),
     onResume: () => void resumeRun(activePlatform),
@@ -1612,9 +1813,6 @@ export default function App() {
 
   const updateSetting = useCallback(async (patch: Partial<AppSettings>) => {
     setSettings(prev => ({ ...prev, ...patch }));
-    if (patch.browserProxy) {
-      void call('config.browserProxy', { mode: patch.browserProxy }).catch(() => { });
-    }
     try {
       if (bridge && bridge.setSettings) {
         const s = await bridge.setSettings(patch);
@@ -1696,35 +1894,7 @@ export default function App() {
           theme={themeInfo.theme}
           onTheme={(p) => void updateTheme(p)}
           onResetTheme={() => void resetTheme()}
-          onRecheckBrowser={() => { void call('app.info').then((i: any) => setInfo(i)).catch(() => { }); }}
-          onCheckUpdate={() => {
-            void (async () => {
-              try {
-                const u = await call<{ current: string; latest: string; hasUpdate: boolean; url: string }>('app.checkUpdate');
-                if (u.hasUpdate) {
-                  setToast({ kind: 'info', text: '发现新版本 v' + u.latest });
-                  setUpdateTip({ latest: u.latest, url: u.url });
-                } else {
-                  setToast({ kind: 'info', text: '已是最新版本 v' + u.current });
-                }
-              } catch (e) {
-                setToast({ kind: 'error', text: (e as Error).message });
-              }
-            })();
-          }}
-          onImportCookies={() => {
-            void (async () => {
-              let total = 0;
-              for (const plat of ['chaoxing', 'yuketang'] as PlatformId[]) {
-                try {
-                  const r = await call<{ account: string; cookies: any[] }>('auth.exportCookies', { platform: plat });
-                  const n = await bridge?.importCookies?.({ platform: plat, account: r.account, cookies: r.cookies });
-                  total += n || 0;
-                } catch { /* 这个平台没登录就跳过 */ }
-              }
-              setToast({ kind: 'info', text: total ? '已导入 ' + total + ' 条 Cookie，切到内置浏览器刷新课表看看' : '没读到 Cookie，先在系统浏览器里登录一次' });
-            })();
-          }}
+          onCheckUpdate={() => { void checkForUpdates(true); }}
         />
       );
     }
@@ -1774,13 +1944,15 @@ export default function App() {
 
           <p><b>能做什么</b><br />
             · 学习通：真实播放，无限制课程最高 <b>16x</b>；受限课程自动压到 2x、再不行 1x<br />
-            · 每个视频播完都会回查服务端（isPassed + playTime），没认可就整门课降速并重刷当前知识点<br />
+            · 每个视频播完都会回查服务端（isPassed + playTime），没认可就整门课降速重刷；播放途中也会定时复核，累计观看时长已经达标时直接切到下一个任务点<br />
             · 雨课堂：伪造心跳上报，不用真的看完，一个视频十几秒<br />
             · 双平台可以同时刷，互不影响；每门课独立计算降速<br />
             · 一轮跑完会自动<b>收尾自检</b>：把漏掉的视频任务点补刷一遍，然后弹窗告诉你结果<br />
-            · 遇到验证码 / 网络异常会自动切可见窗口并提示，处理完继续<br />
-            · <b>内置浏览器</b>（默认）：不用另外装 Chrome；也可以切回系统 Chrome / Edge<br />
-            · 内置浏览器和系统浏览器之间支持<b>一键迁移登录态</b><br />
+            · 遇到验证码 / 网络异常会自动进入刷课台全屏或弹出可见验证窗口，处理完继续<br />
+            · <b>内置浏览器</b>：不用另外装 Chrome，登录态按账号独立保存；平台会话未过期时，退出后再次打开仍然保留<br />
+            · 刷课台里直接看实时浏览器画面，不再靠定时截图<br />
+            · 刷课台内一键全屏，侧边栏同步收起；打开日志并向下滚动时视频片会自动收起，不遮挡界面<br />
+            · 隐藏或最小化时从任务栏关闭，会先恢复并聚焦窗口，再弹出关闭方式选择框<br />
             · 托盘常驻，关窗可以选隐藏到后台继续刷</p>
 
           <p><b>怎么用</b><br />
@@ -1792,24 +1964,27 @@ export default function App() {
           <p><b>刷课期间的注意事项</b><br />
             · 别在其它浏览器或手机上打开<b>同一门课的章节页</b> —— 学习通的章节凭证是按"账号+章节"发的，
             另一个页面进来后这边上报可能失效，表现就是视频播完进度不涨。看课表、成绩不受影响。<br />
-            · 刷课用的是独立浏览器实例，不要手动去关它；要停就点界面上的「终止」。</p>
+            · 刷课使用软件内置的浏览器视图，不要另开同平台页面去操作它；要停就点界面上的「终止」。</p>
 
           <p><b>暂时不做的</b><br />
             · <b>刷题 / 答题</b>：章节测验、作业、考试一律不碰，遇到也只会跳过<br />
-            · 自动更新：更新服务器还没接，设置里的开关先留着<br />
+            · 不做静默升级：只在手动检查或开启启动检查时提示，确认后才下载，替换前保留旧版备份<br />
             · 浅色主题：目前只有深色，外观里可以调色但没做浅色方案</p>
 
           <p><b>需要什么</b><br />
-            默认用<b>内置浏览器</b>，下载即用，不需要你另外装浏览器。<br />
-            如果切到「系统 Chrome / Edge」引擎，则需要本机有 Chrome 或 Edge（Edge 是 Win10/11 自带的）。</p>
+            使用软件自带的<b>内置浏览器</b>，下载即用，不需要你另外装 Chrome 或 Edge。</p>
 
           <p><b>数据存在哪</b><br />
             <span className="theme-path">%APPDATA%\xiaofeiyu</span><br />
-            profiles（系统浏览器登录态）、Partitions（内置浏览器登录态）、课表缓存、日志、主题都在这里。
+            Partitions（内置浏览器登录态）、catalog（课表缓存）、logs（日志）、设置与主题都在这里。
             删掉这个目录 = 彻底登出 + 清空所有痕迹。</p>
 
           <p><b>仓库</b><br />
-            <span className="dim">{GITHUB_URL}</span></p>
+            <a
+              className="link"
+              href={GITHUB_URL}
+              onClick={(e) => { e.preventDefault(); void bridge?.openExternal(GITHUB_URL); }}
+            >{GITHUB_URL}</a></p>
         </TextPage>
       );
     }
@@ -1822,8 +1997,24 @@ export default function App() {
              2. 选个位置保存，会得到一个 zip<br />
              3. 把这个 zip 作为附件发给我</p>
           <div className="panel panel--hint" style={{ marginTop: 12 }}>
-            <p>邮箱：<b>Hicarose121020@163.com</b></p>
-            <p>GitHub Issues：<span className="dim">{GITHUB_URL}/issues</span></p>
+            <p>
+              邮箱：
+              <a
+                className="link"
+                href="mailto:Hicarose121020@163.com"
+                onClick={(e) => { e.preventDefault(); void bridge?.openExternal('mailto:Hicarose121020@163.com'); }}
+              >Hicarose121020@163.com</a>
+              <button className="btn" style={{ marginLeft: 8, padding: '2px 8px', fontSize: 12 }} onClick={() => { void bridge?.copyText('Hicarose121020@163.com'); }}>复制</button>
+            </p>
+            <p>
+              GitHub Issues：
+              <a
+                className="link"
+                href={GITHUB_URL + '/issues'}
+                onClick={(e) => { e.preventDefault(); void bridge?.openExternal(GITHUB_URL + '/issues'); }}
+              >{GITHUB_URL}/issues</a>
+              <button className="btn" style={{ marginLeft: 8, padding: '2px 8px', fontSize: 12 }} onClick={() => { void bridge?.copyText(GITHUB_URL + '/issues'); }}>复制</button>
+            </p>
           </div>
           <p><b>邮件里顺手写清这几条，能省一轮来回：</b></p>
           <p>· 哪个平台、哪门课、卡在哪一步<br />
@@ -1848,14 +2039,16 @@ export default function App() {
       return (
         <TaskView
           platform={p.id}
+          account={states[p.id]?.activeAccount || 'default'}
           state={stHere}
           progress={progHere}
           plan={runPlanByP[p.id] || null}
           nodeStates={nodeStatesByP[p.id] || {}}
-          frame={frameByP[p.id] || null}
           humanHint={humanByP[p.id] || null}
           showVideo={!!settings.videoPane}
           onToggleVideo={() => void updateSetting({ videoPane: !settings.videoPane })}
+          fullscreen={taskFullscreenForActive}
+          onToggleFullscreen={() => toggleTaskFullscreen(p.id)}
           error={runErrorByP[p.id] ?? null}
           logs={runLogsByP[p.id] || []}
           courseProgress={progCourseId && scan[progCourseId] ? scan[progCourseId] : null}
@@ -1863,7 +2056,7 @@ export default function App() {
           onPause={() => void pauseRun(p.id)}
           onResume={() => void resumeRun(p.id)}
           onStop={() => void stopRun(p.id)}
-          onBack={() => setDismissedByP(prev => ({ ...prev, [p.id]: true }))}
+          onBack={() => closeTaskView(p.id)}
         />
       );
     }
@@ -1883,10 +2076,9 @@ export default function App() {
         run={runProps}
         scan={scan}
         onSyncAll={() => { void call('catalog.syncProgress', { platform: p.id, limit: 200 }).catch(() => { }); }}
-        engine={settings.browserEngine}
       />
     );
-  }, [page, info, states, catalogs, selected, busyByP, refresh, login, toggle, toggleAll, runProps, scan, exportLogs, logout, settings, updateSetting, themeInfo, runStateByP, dismissedByP, runProgressByP, runPlanByP, nodeStatesByP, runErrorByP, runLogsByP, runBusyByP]);
+  }, [page, info, states, catalogs, selected, busyByP, refresh, login, toggle, toggleAll, runProps, scan, exportLogs, logout, settings, updateSetting, themeInfo, runStateByP, dismissedByP, runProgressByP, runPlanByP, nodeStatesByP, runErrorByP, runLogsByP, runBusyByP, taskFullscreenForActive, toggleTaskFullscreen, closeTaskView]);
 
   if (!disclaimerOk) {
     return (
@@ -1898,7 +2090,7 @@ export default function App() {
         stateOf={(p) => states[p]}
         progressOf={progressOf}
         logoAnimated={settings.logoAnimated}
-        collapsed={settings.sidebarCollapsed}
+        collapsed={settings.sidebarCollapsed || taskFullscreenForActive}
         onToggleCollapse={() => void updateSetting({ sidebarCollapsed: !settings.sidebarCollapsed })}
         runState={anyRunning ? 'running' : 'idle'}
         appVersion={info ? info.version : '-'}
@@ -1917,29 +2109,97 @@ export default function App() {
         stateOf={(p) => states[p]}
         progressOf={progressOf}
         logoAnimated={settings.logoAnimated}
-        collapsed={settings.sidebarCollapsed}
+        collapsed={settings.sidebarCollapsed || taskFullscreenForActive}
         onToggleCollapse={() => void updateSetting({ sidebarCollapsed: !settings.sidebarCollapsed })}
         runState={anyRunning ? 'running' : 'idle'}
         appVersion={info ? info.version : '-'}
       />
       <main className="main">{body}</main>
 
-      {updateTip ? (
+      {updateModal ? (
         <div className="modal">
           <div className="modal__box">
-            <div className="modal__title">有新版本 v{updateTip.latest}</div>
+            <div className="modal__title">
+              {updateModal.info?.hasUpdate ? '发现新版本 v' + updateModal.info.latest : '检查更新'}
+            </div>
             <div className="modal__body">
-              <p>当前是 v{info ? info.version : '-'}，GitHub 上已经有更新的版本了。</p>
-              <p className="dim">点下面的按钮去下载页，下载后直接覆盖原来的 exe 就行，登录态不会丢。</p>
+              {updateModal.info ? (
+                <>
+                  <p>当前 v{info ? info.version : '-'}，最新发布版本是 v{updateModal.info.latest}。</p>
+                  {updateModal.info.asset ? (
+                    <p className="dim">
+                      安装包：{updateModal.info.asset.name} · {fmtBytes(updateModal.info.asset.size)}
+                      {updateModal.info.asset.digest ? ' · 已提供 SHA256 校验' : ' · 发布页未提供校验摘要'}
+                    </p>
+                  ) : (
+                    <p>这个版本没有可直接安装的 Windows 包，请打开 Releases 手动下载。</p>
+                  )}
+                  {updateModal.info.notes ? (
+                    <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12, maxHeight: 170, overflow: 'auto', margin: '8px 0' }}>
+                      {updateModal.info.notes}
+                    </pre>
+                  ) : null}
+                  <p className="dim">
+                    点击「下载并安装」后才会下载；校验失败会停下，替换前会保留旧版 .bak 备份；新版启动即失败会自动恢复旧版。
+                    程序没有代码签名，系统可能提示来源不明。
+                  </p>
+                  {updateBusy ? (
+                    <div style={{ marginTop: 10 }}>
+                      <div className="task__bar">
+                        <div className="task__bar-fill" style={{ width: (updatePercent ?? 0) + '%' }} />
+                      </div>
+                      <p className="dim" style={{ marginTop: 6 }}>
+                        {updatePhase === 'downloading' ? '正在下载更新包'
+                          : updatePhase === 'verifying' ? '正在校验文件'
+                            : updatePhase === 'extracting' ? '正在解压安装包'
+                              : '正在替换程序并重启'}
+                        {updatePercent != null && updatePhase !== 'installing' ? ' · ' + updatePercent + '%' : ''}
+                      </p>
+                    </div>
+                  ) : null}
+                  {updateModal.error ? <p style={{ color: '#ff8b86', marginTop: 8 }}>{updateModal.error}</p> : null}
+                </>
+              ) : (
+                <>
+                  <p>检查更新没有成功：{updateModal.error}</p>
+                  <p className="dim">可以直接打开 Releases 页面手动下载新版本。</p>
+                </>
+              )}
             </div>
             <div className="modal__actions">
-              <button className="btn" onClick={() => setUpdateTip(null)}>以后再说</button>
-              <button
-                className="btn btn--primary"
-                onClick={() => { void bridge?.openExternal(updateTip.url); setUpdateTip(null); }}
-              >
-                去下载
-              </button>
+              {updateModal.info ? (
+                <>
+                  <button
+                    className="btn"
+                    disabled={updateBusy}
+                    onClick={() => { setUpdateModal(null); setUpdatePhase('idle'); setUpdatePercent(null); }}
+                  >
+                    暂不更新
+                  </button>
+                  <button className="btn" disabled={updateBusy} onClick={() => { void bridge?.openExternal(updateModal.fallbackUrl); }}>
+                    去 Releases
+                  </button>
+                  {updateModal.info.asset ? (
+                    <button className="btn btn--primary" disabled={updateBusy} onClick={() => void startUpdateInstall()}>
+                      {updatePhase === 'downloading' ? '下载中…'
+                        : updatePhase === 'verifying' ? '校验中…'
+                          : updatePhase === 'extracting' ? '解压中…'
+                            : updatePhase === 'installing' ? '正在安装…'
+                              : updateModal.error ? '重试下载并安装' : '下载并安装'}
+                    </button>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <button className="btn" onClick={() => setUpdateModal(null)}>关闭</button>
+                  <button
+                    className="btn btn--primary"
+                    onClick={() => { void bridge?.openExternal(updateModal.fallbackUrl); setUpdateModal(null); }}
+                  >
+                    打开 Releases
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -2067,22 +2327,6 @@ export default function App() {
             <div className="modal__actions">
               <button className="btn" onClick={() => setConfirmStart(false)}>取消</button>
               <button className="btn btn--primary" onClick={() => void doStart()}>知道了，开始</button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {browserMissing ? (
-        <div className="modal">
-          <div className="modal__box">
-            <div className="modal__title">这台电脑上没找到 Chrome / Edge</div>
-            <div className="modal__body">
-              <p>你现在选的是「系统浏览器」引擎，但本机没有 Chrome 或 Edge。</p>
-              <p>两个办法：装一个 Chrome，或者到「设置 → 浏览器引擎」切回 <b>内置浏览器</b>（软件自带，免安装）。</p>
-            </div>
-            <div className="modal__actions">
-              <button className="btn" onClick={() => { void call('app.info').then((i: any) => setInfo(i)).catch(() => { }); }}>重新检测</button>
-              <button className="btn btn--primary" onClick={() => { void bridge?.openExternal('https://www.google.com/chrome/'); }}>去下载 Chrome</button>
             </div>
           </div>
         </div>

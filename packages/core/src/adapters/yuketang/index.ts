@@ -26,8 +26,13 @@ function isLoginUrl(url: string): boolean {
 
 function extractAccount(): string | undefined {
   const el = document.querySelector('[class*="userName"], [class*="user-name"], [class*="nickname"], [class*="avatar"] span');
-  const txt = ((el && el.textContent) || '').replace(/\s+/g, ' ').trim();
-  return txt ? txt.slice(0, 24) : undefined;
+  const raw = ((el && el.textContent) || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return undefined;
+  const txt = raw
+    .replace(/(个人中心|下载安装包|退出|消息|设置|登录|注册).*$/, '')
+    .replace(/^你好[，,\s]*/, '')
+    .trim();
+  return (txt || raw).slice(0, 24);
 }
 
 /** 页面里跑：直接打课表接口，比抠 DOM 稳 */
@@ -69,16 +74,29 @@ function pickCourses(payload: any): RawCourse[] {
     }
     if (id) {
       let name = '';
-      for (const k of nameKeys) {
-        const v = node[k];
-        if (typeof v === 'string' && v.trim()) { name = v.trim(); break; }
+      // 雨课堂这个接口里 name 是"班级名"（2026秋-材料科学与工程251班），
+      // 真正的课程名在 course.name 里，优先用它
+      const courseObj = node.course && typeof node.course === 'object' ? node.course : null;
+      if (courseObj && typeof courseObj.name === 'string' && courseObj.name.trim()) {
+        name = courseObj.name.trim();
+      }
+      if (!name) {
+        for (const k of nameKeys) {
+          const v = node[k];
+          if (typeof v === 'string' && v.trim()) { name = v.trim(); break; }
+        }
       }
       if (name && !seen.has(id)) {
         seen.add(id);
         let teacher = '';
-        for (const k of ['teacher_name', 'teacherName', 'teacher', 'lecturer']) {
-          const v = node[k];
-          if (typeof v === 'string' && v.trim()) { teacher = v.trim(); break; }
+        const t = node.teacher;
+        if (t && typeof t === 'object' && typeof t.name === 'string') teacher = t.name.trim();
+        if (!teacher && typeof t === 'string') teacher = t.trim();
+        if (!teacher) {
+          for (const k of ['teacher_name', 'teacherName', 'lecturer']) {
+            const v = node[k];
+            if (typeof v === 'string' && v.trim()) { teacher = v.trim(); break; }
+          }
         }
         out.push({ classroomId: id, name: name.slice(0, 60), teacher: teacher || undefined });
         return;
@@ -118,8 +136,9 @@ async function openHome(session: BrowserSession): Promise<import('playwright-cor
   return page;
 }
 
-async function auth(session: BrowserSession, opts: { navigate?: boolean } = {}): Promise<AuthState> {
-  const page = opts.navigate === false ? await session.page() : await openHome(session);
+async function auth(session: BrowserSession, opts: { navigate?: boolean; page?: import('playwright-core').Page } = {}): Promise<AuthState> {
+  // 登录流程里必须盯住"用户正在扫码的那个页面"，不能随便取最新的页
+  const page = opts.page || (opts.navigate === false ? await session.page() : await openHome(session));
   if (isLoginUrl(page.url())) return { loggedIn: false };
   const probe = await callApi(page, API_COURSES);
   const code = probe.data && typeof probe.data.errcode === 'number' ? probe.data.errcode : 0;
