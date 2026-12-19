@@ -57,6 +57,8 @@ export interface YuketangRunOptions {
   onNodeFinished?: (leaf: YuketangLeaf, ok: boolean, reason?: string) => void;
   /** 视频之间的随机间隔，默认 [1500, 4000] 毫秒 */
   nodeGapMs?: [number, number];
+  /** 只处理这些 leaf id（手动跳转从某个知识点开始时由任务控制器传入） */
+  onlyKeys?: string[];
 }
 
 export interface YuketangRunResult {
@@ -262,6 +264,10 @@ export async function runCourse(
     ' 个，已完成 ' + chapter.doneCount + '，待完成 ' + chapter.pending.length);
 
   let todo = chapter.pending.slice();
+  if (opts.onlyKeys && opts.onlyKeys.length) {
+    const allow = new Set(opts.onlyKeys);
+    todo = todo.filter(l => allow.has(l.id));
+  }
   if (opts.max && opts.max > 0) todo = todo.slice(0, opts.max);
 
   if (!todo.length) {

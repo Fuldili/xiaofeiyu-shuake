@@ -4,6 +4,13 @@ import { CoreError } from '../errors';
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
+type CdpCookie = { name: string; value: string; domain?: string; path?: string; secure?: boolean };
+
+function cdpCookieUrl(c: CdpCookie): string {
+  const host = String(c.domain || '').replace(/^\./, '');
+  return (c.secure ? 'https://' : 'http://') + host + (c.path || '/');
+}
+
 let hostReqSeq = 0;
 /** 请主进程建宿主窗口，然后连它的 CDP 端点 */
 async function connectElectronHost(platform: string, account: string, visible: boolean, embedded: boolean): Promise<BrowserContext> {
@@ -14,11 +21,11 @@ async function connectElectronHost(platform: string, account: string, visible: b
 
   const port = Number(process.env.CP_CDP_PORT || 9333);
   let browser = null;
-  for (let i = 0; i < 40 && !browser; i++) {
+  for (let i = 0; i < 20 && !browser; i++) {
     try {
-      browser = await chromium.connectOverCDP('http://127.0.0.1:' + port, { timeout: 3000 });
+      browser = await chromium.connectOverCDP('http://127.0.0.1:' + port, { timeout: 1500 });
     } catch {
-      await sleep(500);
+      await sleep(300);
     }
   }
   if (!browser) throw new CoreError('NO_BROWSER', '内置浏览器没起来', '宿主窗口没有暴露 CDP 端点');
@@ -101,14 +108,14 @@ export class BrowserSession {
   private async resolveHostPage(): Promise<Page> {
     if (this.hostPage && !this.hostPage.isClosed()) return this.hostPage;
     this.hostPage = null;
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 120; i++) {
       const pages = await this.hostPages();
       if (pages.length) {
         this.hostPage = pages[pages.length - 1];
         return this.hostPage;
       }
-      // 宿主窗口如果被意外销毁，每 2 秒请主进程重新建一次
-      if (i > 0 && i % 8 === 0) {
+      // 宿主窗口如果被意外销毁，每 4 秒请主进程重新建一次
+      if (i > 0 && i % 16 === 0) {
         try {
           process.stdout.write(JSON.stringify({ type: 'host', id: Math.floor(Math.random() * 1e6), action: 'ensure', platform: this.platform, account: this.account, visible: false }) + '\n');
         } catch { /* ignore */ }
@@ -172,6 +179,52 @@ export class BrowserSession {
     } catch {
       return null;
     }
+  }
+
+  /** 读取指定 page 所属分区（partition）的 Cookie；不能用 ctx.cookies，多账号时会把其它分区的 Cookie 混进来。 */
+  async cookiesFor(urls: string[], page?: Page): Promise<CdpCookie[]> {
+    try {
+      const target = page || await this.page();
+      const cdp = await this.ctx.newCDPSession(target);
+      try {
+        const got = await cdp.send('Network.getCookies', { urls });
+        return (got.cookies || []) as CdpCookie[];
+      } finally {
+        await cdp.detach().catch(() => { /* ignore */ });
+      }
+    } catch { return []; }
+  }
+
+  /** 只清理当前 page 所属分区的指定 Cookie；用于重新登录前清掉过期认证 Cookie。 */
+  async deleteCookiesByName(names: string[], page?: Page): Promise<number> {
+    if (!names.length) return 0;
+    const wanted = new Set(names);
+    const urls = [
+      'https://chaoxing.com', 'https://i.chaoxing.com', 'https://mooc1.chaoxing.com', 'https://passport2.chaoxing.com',
+      'https://yuketang.cn', 'https://www.yuketang.cn',
+    ];
+    try {
+      const target = page || await this.page();
+      const cdp = await this.ctx.newCDPSession(target);
+      try {
+        const got = await cdp.send('Network.getCookies', { urls });
+        const seen = new Set<string>();
+        let removed = 0;
+        for (const c of (got.cookies || []) as CdpCookie[]) {
+          if (!wanted.has(c.name)) continue;
+          const key = c.name + '|' + (c.domain || '') + '|' + (c.path || '/');
+          if (seen.has(key)) continue;
+          seen.add(key);
+          try {
+            await cdp.send('Network.deleteCookies', { name: c.name, url: cdpCookieUrl(c) });
+            removed++;
+          } catch { /* 单个 Cookie 删除失败不影响继续 */ }
+        }
+        return removed;
+      } finally {
+        await cdp.detach().catch(() => { /* ignore */ });
+      }
+    } catch { return 0; }
   }
 
   async setVisible(visible: boolean, embedded = false): Promise<void> {

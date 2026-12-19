@@ -29,6 +29,18 @@ function isLoginUrl(url: string): boolean {
   return /passport2?\.chaoxing\.com/i.test(url) || /\/login\.?\w*\?/i.test(url);
 }
 
+/** 登录轮询用的判定：只认真正的认证 Cookie，不依赖页面停在哪个 URL。 */
+export function hasChaoxingAuthCookie(cookies: Array<{ name?: string; value?: string }>): boolean {
+  return cookies.some(c => !!c.value && (c.name === '_uid' || c.name === 'SESSID' || c.name === 'UID'));
+}
+
+const AUTH_COOKIE_URLS = [
+  'https://chaoxing.com',
+  'https://i.chaoxing.com',
+  'https://mooc1.chaoxing.com',
+  'https://passport2.chaoxing.com',
+];
+
 /**
  * 页面里跑：把课表从 DOM 里抠出来。必须自包含。
  * 以 li 为单位解析 —— 每门课有多个 a（封面 + 标题）指向同一个 stucoursemiddle，
@@ -123,13 +135,20 @@ async function openHome(session: BrowserSession): Promise<import('playwright-cor
   return page;
 }
 
-async function auth(session: BrowserSession, opts: { navigate?: boolean } = {}): Promise<AuthState> {
-  const page = opts.navigate === false ? await session.page() : await openHome(session);
-  // 登录轮询时只看 URL：此时页面还停在登录后的跳转页，没有课程链接是正常的
+async function auth(session: BrowserSession, opts: { navigate?: boolean; page?: import('playwright-core').Page } = {}): Promise<AuthState> {
+  const page = opts.page || (opts.navigate === false ? await session.page() : await openHome(session));
+  if (opts.navigate === false) {
+    // 登录窗口可能停在 passport、二维码页或第三方 OAuth 中转页，按 Cookie 判断才不漏登录
+    if (isVerifyUrl(page.url())) return { loggedIn: false };
+    const cookies = await session.cookiesFor(AUTH_COOKIE_URLS, page);
+    if (!hasChaoxingAuthCookie(cookies)) return { loggedIn: false };
+    const account = await page.evaluate(extractAccount).catch(() => undefined);
+    return { loggedIn: true, account: account || undefined };
+  }
+  // 复核阶段：导航到课程列表再判断
   if (isLoginUrl(page.url())) return { loggedIn: false };
   if (isVerifyUrl(page.url())) return { loggedIn: false };
   const account = await page.evaluate(extractAccount).catch(() => undefined);
-  if (opts.navigate === false) return { loggedIn: true, account: account || undefined };
 
   let hasCourses = await page.evaluate(() => document.querySelectorAll('a[href*="stucoursemiddle"]').length).catch(() => 0);
   // 课表有时整个渲染在 iframe 里，只看主页面会误判成"没登录"

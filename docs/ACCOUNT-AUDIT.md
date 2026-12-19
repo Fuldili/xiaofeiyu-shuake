@@ -1,6 +1,6 @@
 # 账号 / 课表 / 会话 子系统审计
 
-> 2026-12-06 初版；2026-12-14 按内置浏览器收尾更新。
+> 2026-12-06 初版；2026-12-14 按内置浏览器收尾更新；2026-12-19 按 v1.0.18 同步登录检测与任务点跳过缓存。
 > 这个文件记录每条链路的**约定**和**已知风险**，以后改这块先读它，别再靠打补丁。
 
 ## 一、数据存放
@@ -10,6 +10,7 @@
 | 账号表 | `runtime/auth.json` | `{ platform: { active, accounts:[{id,label,at}] } }` |
 | 内置浏览器存储 | `Partitions/<platform>-<account>/` | 每个账号独立 partition，换账号=换存储 |
 | 课表缓存 | `catalog/<platform>-<account>.json` | 老版本是 `<platform>.json`，读的时候回退 |
+| 任务点跳过缓存 | `runtime/task-skip-cache.json` | 视频/文档/PPT 已刷、仅题目未做的节点；7 天有效，按平台+账号+课程隔离；浏览器缓存清理不删有效记录 |
 | 主题 | `theme.json` | — |
 
 **不变量**：
@@ -22,10 +23,11 @@
 ### 登录 `session.login {platform, account?}`
 1. 账号 id = 指定值 → 否则当前 active → 否则 `default`
 2. 开**可见**宿主窗口（1000×720，可聚焦）
-3. 轮询 `auth({navigate:false})`：只看 URL 是否还在登录页
-4. 检到登录 → 等 2.5s 让 cookie 落盘 → **藏窗**
-5. 用同一 partition 重新开后台会话，跑 `auth({navigate:true})` **复核**（最多 3 次）
-6. 复核通过才写 auth.json 并广播 `auth.done`
+3. 登录前清掉当前账号分区的旧认证 Cookie，避免旧 Cookie 被当成新登录
+4. 轮询 `auth({navigate:false})`：学习通看分区认证 Cookie（`_uid`/`SESSID`/`UID`），雨课堂看课表接口回执（`errcode=0`）；不再依赖页面离开登录 URL
+5. 检测到登录 → 等约 2.5s 让 Cookie 落盘 → **藏窗**
+6. 用同一 partition 重新开后台会话，跑 `auth({navigate:true})` **复核**（最多 3 次）
+7. 复核通过才写 auth.json 并广播 `auth.done`
 
 风险：第 5 步如果页面被风控（`antispiderShowVerify.ac`）挡住，会判未登录 → 抛 NEED_LOGIN。现在会识别成 CAPTCHA 并自动开窗。
 

@@ -9,6 +9,7 @@ import * as pool from './sessionPool';
 import * as authStore from './authStore';
 import { isTaskBusy } from './task';
 import type { BrowserSession } from './browser/session';
+import type { Page } from 'playwright-core';
 import { callHost, logHostFailure } from './hostBridge';
 import { enqueueOp, bumpEpoch, epochOf, opKey, queueIdle } from './platformOps';
 
@@ -17,14 +18,26 @@ import { emit } from './events';
 export { emit, onEvent } from './events';
 // 任务控制器
 export {
-  startTask, stopTask, pauseTask, resumeTask, getTaskState, estimateTask, isTaskBusy,
+  startTask, stopTask, pauseTask, resumeTask, jumpTask, retryManualSkipped, getTaskState, estimateTask, isTaskBusy,
 } from './task';
 export type { StartOptions, EstimateCourse } from './task';
 
-export const VERSION = process.env.CP_APP_VERSION || '1.0.8';
+export const VERSION = process.env.CP_APP_VERSION || '1.0.18';
 
 const catalogs = new Map<string, Catalog>();
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+const LOGIN_AUTH_COOKIES: Record<PlatformId, string[]> = {
+  chaoxing: ['_uid', 'SESSID', 'UID'],
+  yuketang: ['sessionid'],
+};
+
+/** 登录前清掉可能残留的旧认证 Cookie，避免把过期登录误判成刚登录成功。 */
+async function clearStaleAuthCookies(session: BrowserSession, platform: PlatformId, page: Page): Promise<void> {
+  const names = LOGIN_AUTH_COOKIES[platform] || [];
+  if (!names.length) return;
+  const removed = await session.deleteCookiesByName(names, page).catch(() => 0);
+  if (removed) info('login', platform + ' 清理旧登录 Cookie ' + removed + ' 个');
+}
 
 function ensurePlatform(p: string): PlatformId {
   if (p === 'chaoxing' || p === 'yuketang') return p;
@@ -162,15 +175,30 @@ export function getCachedCatalog(platform: string, account?: string): Catalog | 
 
 /** 正在登录的平台：这段时间内其它操作不能去导航同一个页面（内置引擎只有一个宿主页） */
 const loginInFlight = new Set<PlatformId>();
+const loginCancelled = new Set<PlatformId>();
 
 export function isLoggingIn(platform: string): boolean {
   return loginInFlight.has(platform as PlatformId);
+}
+
+/** 用户关闭登录窗口或在主界面点取消时调用；不传平台表示取消全部正在登录的平台。 */
+export function cancelLogin(platform?: string): boolean {
+  if (platform) {
+    const id = ensurePlatform(platform);
+    if (!loginInFlight.has(id)) return false;
+    loginCancelled.add(id);
+    return true;
+  }
+  let any = false;
+  for (const id of loginInFlight) { loginCancelled.add(id); any = true; }
+  return any;
 }
 
 export async function login(platform: string, opts: { timeoutMs?: number; account?: string } = {}): Promise<{ loggedIn: boolean; account?: string; accountId?: string }> {
   const id = ensurePlatform(platform);
   const accountId = opts.account || (authStore.isLoggedIn(id) ? authStore.activeAccount(id) : 'default');
   const opK = opKey(id, accountId);
+  loginCancelled.delete(id);
   loginInFlight.add(id);
   bumpEpoch(opK);
   try {
@@ -184,8 +212,25 @@ export async function login(platform: string, opts: { timeoutMs?: number; accoun
     emit(EV.browserState, { platform: id, running: false });
     throw e;
   } finally {
+    loginCancelled.delete(id);
     loginInFlight.delete(id);
   }
+}
+
+/** 登录页最多重试一次；失败时给出可读错误，而不是留一个白框让用户干等。 */
+async function openLoginPage(page: import('playwright-core').Page, url: string): Promise<void> {
+  let last: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      return;
+    } catch (e) {
+      last = e;
+      if (attempt === 0) await sleep(1000);
+    }
+  }
+  warn('login', '登录页加载失败：' + String((last as Error)?.message || last).slice(0, 180));
+  throw new CoreError('PLATFORM', '登录页加载失败，请检查网络后重试');
 }
 
 async function loginInner(id: PlatformId, opts: { timeoutMs?: number; account?: string }): Promise<{ loggedIn: boolean; account?: string; accountId?: string }> {
@@ -197,19 +242,23 @@ async function loginInner(id: PlatformId, opts: { timeoutMs?: number; account?: 
   const session = await pool.acquire(id, { visible: true, headless: false, account: accountId });
   emit(EV.browserState, { platform: id, running: true });
 
+  if (loginCancelled.has(id)) throw new CoreError('LOGIN_CANCELLED', '已取消登录');
   const page = await session.page();
-  await page.goto(adapter.meta.loginUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => { });
+  await clearStaleAuthCookies(session, id, page);
+  if (loginCancelled.has(id)) throw new CoreError('LOGIN_CANCELLED', '已取消登录');
+  await openLoginPage(page, adapter.meta.loginUrl);
   info('login', id + ' 等待登录…');
 
   const deadline = Date.now() + (opts.timeoutMs ?? 300000);
   while (Date.now() < deadline) {
-    await sleep(2500);
-    if (adapter.isLoginUrl(page.url())) continue;
+    await sleep(1500);
+    if (loginCancelled.has(id)) throw new CoreError('LOGIN_CANCELLED', '已取消登录');
     const state = await adapter.auth(session, { navigate: false, page }).catch(() => ({ loggedIn: false } as any));
     if (state.loggedIn) {
+      if (loginCancelled.has(id)) throw new CoreError('LOGIN_CANCELLED', '已取消登录');
       info('login', id + ' 检测到登录，正在复核…');
       // 多等一会再关，确保 cookie 落盘
-      await sleep(2500);
+      await sleep(2000);
       await pool.release(id, accountId);
       emit(EV.browserState, { platform: id, running: false });
 
@@ -232,6 +281,7 @@ async function loginInner(id: PlatformId, opts: { timeoutMs?: number; account?: 
         warn('login', id + ' 复核失败：登录态没落盘');
         throw new CoreError('NEED_LOGIN', '登录没有生效', '可能是浏览器没把登录态写进磁盘，再登一次试试');
       }
+      if (loginCancelled.has(id)) throw new CoreError('LOGIN_CANCELLED', '已取消登录');
 
       const label = verified.account || state.account;
       info('login', id + '/' + accountId + ' 登录成功 ' + (label || ''));

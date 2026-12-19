@@ -1,6 +1,6 @@
 {
   "name": "@cp/desktop",
-  "version": "1.0.8",
+  "version": "1.0.18",
   "private": true,
   "main": "main/main.cjs",
   "scripts": {

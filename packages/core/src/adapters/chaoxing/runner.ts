@@ -5,10 +5,18 @@ import { CoreError } from '../../errors';
 import { catalogFile } from '../../paths';
 import { log as writeLog } from '../../log';
 
+/** 用户在其他设备进入章节页时，学习通会把旧页面推到 monitor_temp 警告页或首页。 */
+const REMOTE_USE_RE = /detect\.chaoxing\.com\/api\/monitor_?temp|i\.mooc\.chaoxing\.com\/space\/index/i;
+export function isRemoteUseUrl(url: string): boolean { return REMOTE_USE_RE.test(String(url || '')); }
+function remoteUseError(): CoreError {
+  return new CoreError('REMOTE_USE', '检测到用户正在使用学习通，暂停刷课');
+}
+
 /** 页面落到登录/风控页时抛 CAPTCHA，让任务层切可见窗口等用户处理。 */
 async function assertPageUsable(page: Page): Promise<void> {
   let url = '';
   try { url = page.url(); } catch { /* ignore */ }
+  if (isRemoteUseUrl(url)) throw remoteUseError();
   if (/passport2?\.chaoxing|antispider|showverify|verifycode|captcha|\/login/i.test(url)) {
     throw new CoreError('CAPTCHA', '学习通需要重新登录或完成人机验证', '请在弹出的内置浏览器窗口里完成');
   }
@@ -109,6 +117,28 @@ export interface RunSummary {
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 const fmt = (s: number) => Math.floor(s / 60) + 'm' + String(Math.round(s % 60)).padStart(2, '0') + 's';
+
+/** 高倍速下偶尔卡在缓冲/解码器不推进：先暂停缓冲，再轻推位置，仍不行才降速重试。 */
+export function nextStallRecovery(rate: number, stuckMs: number, kicks: number): 'none' | 'hold' | 'nudge' | 'stop' {
+  const stepMs = rate >= 8 ? 6000 : (rate >= 4 ? 10000 : 0);
+  if (!stepMs || kicks >= 3) return 'none';
+  if (kicks === 0) return stuckMs >= stepMs ? 'hold' : 'none';
+  if (kicks === 1) return stuckMs >= stepMs * 2 ? 'nudge' : 'none';
+  return stuckMs >= stepMs * 3 ? 'stop' : 'none';
+}
+
+/** 页面主线程卡住时 frame.evaluate 可能永远不返回，给每次采样加超时。 */
+async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ms); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 function makeLogger(opts: RunOptions) {
   return (level: 'info' | 'warn' | 'error' | 'debug', msg: string) => {
@@ -258,6 +288,7 @@ function entryUrl(course: ChaoxingCourse, cpi: string): string {
 
 async function waitFrame(page: Page, re: RegExp, tries: number): Promise<Frame | null> {
   for (let i = 0; i < tries; i++) {
+    if (isRemoteUseUrl(page.url())) throw remoteUseError();
     const f = page.frames().find(x => re.test(x.url()));
     if (f) return f;
     await sleep(1000);
@@ -277,11 +308,13 @@ export async function fetchChapterHtml(page: Page, course: ChaoxingCourse, cpi: 
   // 老实等 7 秒（页面里有一堆异步跳转，点早了会点错元素），但期间如果已经拿到章节就直接往下走
   for (let i = 0; i < 14 && !html; i++) {
     if (page.isClosed()) throw new CoreError('NO_BROWSER', '学习通页面已关闭，正在重建浏览器');
+    if (isRemoteUseUrl(page.url())) throw remoteUseError();
     await sleep(500);
   }
   if (!html) await page.evaluate(clickChapterTab).catch(() => { });
   for (let i = 0; i < 30 && !html; i++) {
     if (page.isClosed()) throw new CoreError('NO_BROWSER', '学习通页面已关闭，正在重建浏览器');
+    if (isRemoteUseUrl(page.url())) throw remoteUseError();
     await sleep(500);
   }
   emit('debug', '    章节树耗时 ' + (Date.now() - t0) + 'ms' + (html ? '' : '（超时）'));
@@ -384,6 +417,8 @@ async function playVideo(
   let startPos: number | null = null;
   let lastPos = 0;
   let lastMoveAt = Date.now();
+  let softKicks = 0;
+  let evalHungSince = 0;
   for (;;) {
     if (signal?.aborted) {
       await vf.evaluate(() => {
@@ -392,20 +427,32 @@ async function playVideo(
       }).catch(() => { });
       return { ok: false, reason: 'aborted', duration };
     }
+    let curMainUrl = '';
+    try { curMainUrl = vf.page().url(); } catch { /* 页面切换/关闭交给后面的采样与超时 */ }
+    if (isRemoteUseUrl(curMainUrl)) throw remoteUseError();
     const elapsed = (Date.now() - started) / 1000;
     if (elapsed > effectiveStall) return { ok: false, reason: 'stall', duration, usedSec: elapsed, rate: realRate };
 
-    const st = await vf.evaluate(() => {
+    const st = await withTimeout(vf.evaluate(() => {
       const v = document.querySelector('video') as HTMLVideoElement | null;
       if (!v) return null;
       const g = (window as any).__cpGuard;
       let real = v.playbackRate;
       try { if (g && g.native) real = g.native.get.call(v); } catch (e) { /* ignore */ }
       if (v.paused && !v.ended && v.readyState >= 2) { void v.play().catch(() => { }); }
-      return { t: v.currentTime, d: v.duration, p: v.paused, real };
-    }).catch(() => null);
+      return { t: v.currentTime, d: v.duration, p: v.paused, real, ended: v.ended };
+    }).catch(() => null), 3000);
 
-    if (!st) { await sleep(1500); continue; }
+    if (!st) {
+      if (!evalHungSince) evalHungSince = Date.now();
+      if (Date.now() - evalHungSince > 15000) {
+        emit('warn', '    视频页面连续 15 秒没有响应，判定卡死');
+        return { ok: false, reason: 'stalled', duration, usedSec: (Date.now() - started) / 1000, rate: realRate };
+      }
+      await sleep(1000);
+      continue;
+    }
+    evalHungSince = 0;
     if (Number.isFinite(st.real)) realRate = st.real;
     // 每 2 秒给界面喂一次「视频 2/4 · 03:12 / 08:22 · x2」
     if (onTick && elapsed - lastTick >= 2) {
@@ -436,6 +483,7 @@ async function playVideo(
     if (st.t > lastPos + 0.25) {
       lastPos = st.t;
       lastMoveAt = Date.now();
+      softKicks = 0;
     } else if (Date.now() - lastMoveAt > noProgressSec * 1000) {
       emit('warn', '    播放位置 ' + Math.round(lastPos) + 's 已经 ' + noProgressSec + 's 没动，判定卡死');
       return { ok: false, reason: 'stalled', duration, usedSec: (Date.now() - started) / 1000, rate: realRate };
@@ -462,6 +510,46 @@ async function playVideo(
         await sleep(2500);
       }
       break;
+    }
+    // 16x/8x 偶尔会停在缓冲或解码器不推进：别等 90 秒，也别立刻降速，先做两级软恢复。
+    if (!st.ended) {
+      const action = nextStallRecovery(rate, Date.now() - lastMoveAt, softKicks);
+      if (action !== 'none') {
+        const stuckSec = Math.round((Date.now() - lastMoveAt) / 1000);
+        if (action === 'hold') {
+          softKicks = 1;
+          emit('info', '    视频位置 ' + Math.round(st.t) + 's 已 ' + stuckSec + 's 未推进，暂停 2 秒让缓冲追上…');
+          await vf.evaluate(() => {
+            const v = document.querySelector('video') as HTMLVideoElement | null;
+            if (v && !v.paused) { try { v.pause(); } catch (e) { /* ignore */ } }
+          }).catch(() => { });
+          await sleep(2000);
+          await vf.evaluate(() => {
+            const v = document.querySelector('video') as HTMLVideoElement | null;
+            if (!v) return;
+            try { v.muted = true; } catch (e) { /* ignore */ }
+            void v.play().catch(() => { });
+          }).catch(() => { });
+          continue;
+        }
+        if (action === 'nudge') {
+          softKicks = 2;
+          emit('warn', '    仍未推进，轻推播放位置 0.05s 尝试唤醒解码器…');
+          await vf.evaluate(() => {
+            const v = document.querySelector('video') as HTMLVideoElement | null;
+            if (!v) return;
+            try {
+              if (Number.isFinite(v.duration) && v.currentTime < v.duration - 1) v.currentTime = v.currentTime + 0.05;
+            } catch (e) { /* ignore */ }
+            try { v.muted = true; } catch (e) { /* ignore */ }
+            void v.play().catch(() => { });
+          }).catch(() => { });
+        }
+        if (action === 'stop') {
+          emit('warn', '    连续唤醒无效（' + stuckSec + 's 未推进），判定卡死，降速重试');
+          return { ok: false, reason: 'stalled', duration, usedSec: elapsed, rate: realRate };
+        }
+      }
     }
     if (elapsed - lastLog > 20) {
       lastLog = elapsed;
@@ -511,6 +599,20 @@ export function nextCourseRate(current: number): number {
 export function isAttachmentDone(a: Pick<AttachmentLite, 'isPassed' | 'attDuration' | 'playTime'>): boolean {
   return !!a.isPassed && (a.attDuration || 0) > 0
     && ((a.playTime || 0) / 1000) >= (a.attDuration || 0) * 0.98;
+}
+
+/** 区分“视频还没通过”和“只有作业/题目没做”，避免把纯题目节点当作视频失败重刷。 */
+export function classifyPendingAttachments(
+  atts: Array<Pick<AttachmentLite, 'type' | 'isPassed' | 'attDuration' | 'playTime'>>,
+): { videoPending: boolean; workPending: boolean; otherPending: boolean; hasNonWorkContent: boolean } {
+  const vids = atts.filter(a => a.type === 'video');
+  const videoPending = vids.some(v =>
+    !v.isPassed || ((v.attDuration || 0) > 0 && (v.playTime || 0) / 1000 < (v.attDuration || 0) * 0.98));
+  const workPending = atts.some(a => a.type === 'work' && !a.isPassed);
+  // 文档/PPT 等其他非题目任务点：没有通过前不能把节点当成“只剩作业”
+  const otherPending = atts.some(a => a.type !== 'video' && a.type !== 'work' && !a.isPassed);
+  const hasNonWorkContent = atts.some(a => a.type !== 'work');
+  return { videoPending, workPending, otherPending, hasNonWorkContent };
 }
 
 /** 整章视频都已看完（允许剩作业/题目）：重进章节时直接跳过，别重播。 */
@@ -585,30 +687,52 @@ async function fetchNodeStatus(session: BrowserSession, page: Page, course: Chao
   }
 }
 
-/** 自检用：返回"还有未完成任务点视频"的知识点 key（作业/题目类不算） */
+export interface PendingNodeAudit {
+  videoKeys: string[];
+  workKeys: string[];
+  /** 已完成非题目内容（视频/文档等）但还有作业/题目未做的节点（可写入 7 天跳过缓存） */
+  cacheWorkKeys: string[];
+}
+
+/** 自检用：同时区分未完成视频节点和纯作业/题目节点；后者不会被自动补刷。 */
+export async function auditPendingNodes(
+  session: BrowserSession,
+  course: ChaoxingCourse,
+  cpi: string,
+  emit: (l: 'info' | 'warn' | 'error' | 'debug', m: string) => void,
+): Promise<PendingNodeAudit> {
+  const page = await session.newPage();
+  try {
+    const html = await fetchChapterHtml(page, course, cpi, emit);
+    const nodes = parseNodes(html).filter(n => n.todo && !SKIP_RE.test(n.title));
+    const videoKeys: string[] = [];
+    const workKeys: string[] = [];
+    const cacheWorkKeys: string[] = [];
+    for (const n of nodes) {
+      const st = await fetchNodeStatus(session, page, course, cpi, n.knowledgeId);
+      const kind = classifyPendingAttachments(st);
+      // isPassed 和 playTime 两个信号一起看：只信 isPassed 会把"其实看完了但没标记"的节点反复重刷
+      if (kind.videoPending) videoKeys.push(n.knowledgeId);
+      else if (kind.workPending && !kind.otherPending) {
+        workKeys.push(n.knowledgeId);
+        if (kind.hasNonWorkContent) cacheWorkKeys.push(n.knowledgeId);
+      }
+    }
+    return { videoKeys, workKeys, cacheWorkKeys };
+  } finally {
+    await session.releasePage(page);
+  }
+}
+
+/** 兼容旧调用：只返回还有未完成视频任务点的知识点 key。 */
 export async function listPendingVideoNodes(
   session: BrowserSession,
   course: ChaoxingCourse,
   cpi: string,
   emit: (l: 'info' | 'warn' | 'error' | 'debug', m: string) => void,
 ): Promise<string[]> {
-  const page = await session.newPage();
-  try {
-    const html = await fetchChapterHtml(page, course, cpi, emit);
-    const nodes = parseNodes(html).filter(n => n.todo && !SKIP_RE.test(n.title));
-    const pending: string[] = [];
-    for (const n of nodes) {
-      const st = await fetchNodeStatus(session, page, course, cpi, n.knowledgeId);
-      const vids = st.filter(a => a.type === 'video');
-      if (!vids.length) continue;                 // 纯作业/题目节点，跳过不刷
-      // isPassed 和 playTime 两个信号一起看：只信 isPassed 会把"其实看完了但没标记"的节点反复重刷
-      const unpassed = vids.some(v => !v.isPassed || (v.attDuration > 0 && v.playTime / 1000 < v.attDuration * 0.98));
-      if (unpassed) pending.push(n.knowledgeId);
-    }
-    return pending;
-  } finally {
-    await session.releasePage(page);
-  }
+  const result = await auditPendingNodes(session, course, cpi, emit);
+  return result.videoKeys;
 }
 
 async function doNode(
@@ -711,7 +835,10 @@ async function doNode(
   const watchedSec = (a: { playTime?: number }) => (a.playTime || 0) / 1000;
   if (shouldSkipNodeAsDone(atts)) {
     emit('info', '  视频任务点都已完成（剩作业/题目），本节点跳过');
-    return { ...base, ok: true, reason: 'already-done', videos: vidsAll.length, videosOk: vidsAll.length };
+    const hasWork = atts.some(a => a.type === 'work') || (cards ? await cards.evaluate(() =>
+      document.querySelectorAll('[class*="ans-job-work"], [class*="ans-job-exam"], [class*="insertwork"]').length > 0,
+    ).catch(() => false) : false);
+    return { ...base, ok: true, reason: 'already-done', videos: vidsAll.length, videosOk: vidsAll.length, work: hasWork };
   }
 
   // 视频任务点按顺序排列：第 N 个 video 帧 ↔ 第 N 个 video 任务点。
@@ -982,7 +1109,7 @@ export async function runCourse(
         emit('warn', '  1x 也没被认可，这个知识点先跳过（可能是作业/题目类任务点），继续下一个');
       }
     } catch (e) {
-      if (e instanceof CoreError && (e.code === 'CAPTCHA' || e.code === 'NEED_LOGIN' || e.code === 'NO_BROWSER')) throw e;
+      if (e instanceof CoreError && (e.code === 'CAPTCHA' || e.code === 'NEED_LOGIN' || e.code === 'NO_BROWSER' || e.code === 'REMOTE_USE')) throw e;
       const em = String((e && (e as Error).message) || e);
       if (/Target page, context or browser has been closed|Target closed|browser has been closed|Page crashed|page was closed/i.test(em)) throw e;
       r = {

@@ -34,6 +34,9 @@ export interface Bridge {
   openThemeDir(): Promise<string>;
   getSettings(): Promise<AppSettings>;
   setSettings(patch: Partial<AppSettings>): Promise<AppSettings>;
+  createDesktopShortcut(): Promise<{ ok: boolean; path?: string; target?: string; replaced?: boolean; error?: string }>;
+  clearCachesNow(): Promise<{ ok: boolean; freedBytes?: number; beforeBytes?: number; afterBytes?: number; busy?: boolean; error?: string }>;
+  uninstallApp(): Promise<{ ok: boolean; error?: string }>;
 }
 
 export interface AppSettings {
@@ -41,6 +44,7 @@ export interface AppSettings {
   logoAnimated: boolean;
   notifyOnDone: boolean;
   clearCacheOnStop: boolean;
+  autoResumeAfterUse: boolean;
   sidebarCollapsed: boolean;
   faceCapture: 'skip' | 'pause';
   rateMode: 'auto' | number;
@@ -50,6 +54,7 @@ export interface AppSettings {
   conflictWarning: boolean;
   showDisclaimer: boolean;
   videoPane: boolean;
+  cacheCleanDays: number;
 }
 
 declare global {

@@ -3,6 +3,8 @@
 > 这些是 M0 搭建过程中真实踩到的，不是理论。
 >
 > **历史说明（2026-12-14）**：下面涉及系统 Chrome/Edge、`profiles/`、登录态迁移、`browserEngine`、`CP_CHROME_PATH` 的段落都是旧引擎时代的记录，现已废弃；当前架构以 `docs/ARCHITECTURE.md` 为准。第 38 节起是内置浏览器收尾阶段的新坑。
+>
+> **当前版本说明（2026-12-19）**：当前发布版本为 v1.0.18；v1.0.9–v1.0.18 的登录修复、搜索/跳转、缓存清理、自检、自动让路与倍速设置等变更见第 57–66 节。第 1–55 节中的旧引擎/旧功能描述仅作历史记录。
 
 ## 1. pnpm 10+ 默认不跑依赖的构建脚本
 
@@ -847,3 +849,275 @@ GitHub Release 资产有 `digest: sha256:...` 时一并校验；zip 包用 `Expa
 - 实测（同一门 18 个待完成知识点的课程）：1x `10240s`、2x `5425s`、8x `1805s`、auto `1203s`；接口修复后 cards 返回 mArg，视频时长被计入。
 - 质量门：`pnpm run typecheck`、`pnpm test`（17 项通过）、`pnpm build`。
 - 版本升到 v1.0.8；打包后同步 `D:\Program Files\XiaoFeiYu` 并创建 GitHub Release。
+
+## 56. v1.0.9：设置页可选创建桌面快捷方式（2026-12-18）
+
+### 实现
+
+- 主进程新增 `cp:createDesktopShortcut`：用 Electron `shell.writeShortcutLink` 在桌面写入 `小肥鱼刷课.lnk`；便携版目标优先取 `PORTABLE_EXECUTABLE_FILE`，避免把快捷方式指向临时解包目录里的 exe；已有同名快捷方式用 `replace` 更新。
+- preload 暴露 `window.cp.createDesktopShortcut`，`bridge.ts` 增加返回类型；设置页「通用」新增「桌面快捷方式」一行，只有用户点击按钮才创建，创建后按钮变为「重新创建快捷方式」，不写设置文件、不自动创建。
+- 版本号升到 v1.0.9；README、CHANGELOG、关于页与架构文档同步。
+
+### 验证
+
+- 质量门：`pnpm run typecheck`、`pnpm test`、`pnpm run build`、`node scripts\scrub.mjs`。
+- 打包版实测：点击设置页按钮能生成 `.lnk`，用 `WScript.Shell` 读取其 `TargetPath`/`Arguments`/`WorkingDirectory`/`IconLocation`，目标必须是原始便携版 exe 而非临时目录；测试后恢复或清理测试快捷方式。
+- README 三张截图更新到 v1.0.9；设置页截图应显示三项默认开启以及新增的桌面快捷方式行。
+
+## 57. v1.0.10：首次登录可靠性、登录窗关闭与关闭弹窗遮挡（2026-12-18）
+
+### 现场症状与复现
+
+- 用户反馈：通过微信/QQ 分发后，部分新用户首次点学习通/雨课堂登录出现「内置浏览器没起来 / 窗口没有就绪」、白框、登录页加载后登录无反应、登录框不消失，并挡住关闭软件时弹出的「退出 / 隐藏到托盘」选择框。
+- 复现 1（确定）：登录窗是 `frame:false` 的无边框 BaseWindow、`parent:main`、无关闭按钮。用雨课堂登录窗打开后向主窗口发 `WM_CLOSE`，渲染层已出现关闭确认 `.modal`，但 `hostInfo` 显示雨课堂登录窗仍 `loginVisible:true` 且压在确认框上；15 秒内无法点击任何按钮，只能等超时或杀进程。
+- 复现 2（未登录探测）：雨课堂登录页 `cookie` 为空，页面内请求 `/v2/api/web/courses/list?identity=2` 返回 `401`、`errcode=401002`、`errmsg="Cookie has no sessionid"`；学习通登录页未登录时 `cookie` 也为空。
+- 代码层根因：
+  1. 登录轮询写死 `if (adapter.isLoginUrl(page.url())) continue;`：扫码成功后只要页面还停在登录 URL、二维码中转页或 OAuth 页（雨课堂微信扫码常见），`auth()` 永远不执行，只能等 5 分钟超时；登录窗于是长期不消失。
+  2. 雨课堂 `auth()` 在登录 URL 上直接返回未登录，且之前只认 `probe.status === 200`，第三方 OAuth 页返回 200 HTML 时还可能误判。
+  3. 旧登录 Cookie 可能留在分区里，重新登录时会被当成「刚登录成功」，复核失败后窗口又立刻消失或登录不生效。
+  4. 登录页 `page.goto` 失败被 `.catch(()=>{})` 吞掉，只剩白框；宿主页 `resolveHostPage` 只等 15 秒，冷启动/首次创建分区慢时会报「没有就绪」。
+  5. CDP 端口固定 9333，被其它软件占用时 Electron 调试端点不可用，core 直接「内置浏览器没起来」。
+
+### 修复
+
+- 登录窗口改为 `frame:true` + `useContentSize:true`，按显示器工作区选择 1000×720 以内的内容尺寸并居中；用户点右上角关闭时在 `close` 事件中先把宿主视图摘回主窗口隐藏区，再 `setImmediate` 销毁窗口并调用 `session.cancelLogin`，视图可复用。
+- 新增 `session.cancelLogin` RPC（支持单平台或全部在途登录）；主界面等待登录时按钮变为「取消登录」。`loginInner` 每 1.5 秒轮询都检查取消标记，复核阶段也检查。
+- `askCloseViaRenderer()` 与 `closeAction=tray` 路径在弹关闭框/隐藏前设置 `loginUiSuppressed` 并 `cancelAndHideLogins()`；`ensureHostWindow`/`setHostVisible` 在抑制期间不再显示登录窗；取消关闭框、托盘恢复、second-instance、托盘点击时复位。
+- 登录前清理当前账号分区的旧认证 Cookie：`BrowserSession.deleteCookiesByName` 用该 page 的 CDP `Network.getCookies` + `Network.deleteCookies`（不能用全局 `ctx.clearCookies`，会把其它账号分区一起清掉）。
+- 学习通登录检测改为 `session.cookiesFor` 读取当前分区内 `chaoxing.com` 的 `_uid`/`SESSID`/`UID` Cookie（非空）；雨课堂登录检测改为直接调用课表接口，`isYuketangAuthProbe` 只在 `status 200`、返回 JSON 对象且 `errcode===0`（或缺省）时为真；登录页 URL 不再直接决定结果。
+- 登录页加载最多重试一次（每次 45 秒），失败抛可读错误「登录页加载失败，请检查网络后重试」。
+- CDP 端口：默认 `--remote-debugging-port=0`，启动时删除旧的 `DevToolsActivePort`，`app.whenReady` 轮询读取 Chromium 写入的实际端口后再 `startCore()`；`CP_REMOTE_DEBUG` / `CP_CDP_PORT` 仍可固定端口供测试。
+- `resolveHostPage` 最长等待 30 秒（120×250ms，每 16 次重发隐藏 ensure）；`connectElectronHost` 改为 20 次 × 1.5s 连接 + 300ms 间隔。
+
+### 实测
+
+- 开发版动态 CDP 端口：主进程日志出现 `cdp port 49758`，core 正常接管内置浏览器，`app.info` 返回 1.0.10。
+- 取消登录：点主界面「取消登录」→ host 变为 `visible:false, mode:hidden, attached:main`，按钮恢复「登录」，toast 为「已取消登录」。
+- 原生关闭按钮：向标题 `雨课堂 · 登录` 的窗口发 `WM_CLOSE` → 登录窗关闭、core 取消、按钮恢复；再次打开登录正常复用宿主视图。
+- 关闭弹窗遮挡：登录窗打开时给主窗口发 WM_CLOSE → 关闭确认框出现且登录窗 `loginVisible:false`；点「取消」后 modal 消失，按钮恢复；确认不会再把登录窗留在确认框之上。
+- 分区 Cookie 清理：在雨课堂分区用 CDP 写入 HttpOnly 的 `sessionid=fake-cookie-test`，取消后重新进入登录，新的 CDP 查询只剩 `csrftoken`，`sessionid` 已被清理；其它分区未受影响。
+- 单测新增 `login-logic.test.mjs` 2 项；总单测 19 项通过；`pnpm run typecheck`、`pnpm run build` 通过。
+- README / CHANGELOG / 架构 / 关于页同步到 v1.0.10；README 三张截图更新为 v1.0.10。
+- 打包版实测（安装目录 v1.0.10，无 CP_REMOTE_DEBUG 环境变量）：`DevToolsActivePort` 实际端口 63096，`app.info.version=1.0.10`；取消登录、原生关闭、主窗口关闭弹窗、分区 Cookie 清理与桌面快捷方式回归均通过。
+- 产物：`release/out/XiaoFeiYu-1.0.10.exe`，113,127,788 字节，SHA-256 `23CCABD39E87D8291EBA89AC6F184073847FC5A27A092D86778AE487B080A80D`；`SHA256SUMS.txt` 同步在仓库根目录和 `release/out`。
+- 新增 `docs/DISTRIBUTION.md`：基于 2026-12-18 调研的国内分发/存储建议（AtomGit Release 主通道、CNB Release 镜像、小飞机网盘备用、Gitee 源码镜像、对象存储/备案要点、传播渠道与上线清单）。
+
+## 58. v1.0.11：选课搜索与 16x 播放卡顿恢复（2026-12-18）
+
+### 选课搜索
+
+- 新增共享纯函数 `filterCourses(courses, query)`：按空白分词，所有词都要命中课程名、教师或课程 id，不区分大小写；空查询返回全部。
+- `PlatformView` 的 `.listbar` 新增搜索框（`.course-search`），实时过滤课程；无结果时显示空态提示；搜索时全选标签变为「全选结果」，`onToggleAll` 只对当前 `visibleCourses` 的 id 生效，隐藏课程的已选状态不受影响；切换平台时清空 query。
+- 新增 `packages/core/test/course-search.test.mjs` 覆盖空查询、名称/教师/id、多关键词与无结果。
+
+### 16x 播放卡顿
+
+- 用户反馈：16x 刷课时偶尔视频位置停住、页面不动，日志里的累计测速因 elapsed 继续增加而不断变小，并非程序主动降速；旧逻辑要等 90 秒才判卡死并降速。
+- `playVideo` 采样改为 `withTimeout(vf.evaluate(...), 3000)`；页面连续 15 秒采样无响应直接判 `stalled`，避免 `evaluate` 永久挂起。
+- 新增 `nextStallRecovery(rate, stuckMs, kicks)`：16x/8x 以 6 秒为步长、4x 以 10 秒为步长；位置未推进时按阶段执行：
+  1. `hold`：暂停 2 秒让缓冲追上，再继续播放（保持原倍速，不降速）；
+  2. `nudge`：位置仍未推进时，在当前时间上轻推 0.05 秒并 `play()`，尝试唤醒解码器；
+  3. `stop`：约 18 秒（4x 30 秒）仍无进展，返回 `stalled` 交给外层降速重试（16→8→4→2）；
+  4. 只要 `currentTime` 推进超过 0.25 秒，`softKicks` 归零。
+- 单测 `chaoxing-logic.test.mjs` 增加恢复阶段断言，`uninstall-helper.test.cjs` 校验卸载脚本中的路径/pid/快捷方式目标判断，单测总数 22 项。
+- 版本升到 v1.0.11；README、CHANGELOG、关于页、架构同步；截图更新到 v1.0.11（课程页展示搜索框）。
+
+## 59. v1.0.11 补：用户数据体积分析、自动清理缓存与一键卸载（2026-12-18）
+
+### 用户数据为什么接近 800 MB
+
+- 不是开发机特有。实测旧备份 `D:\DSH\backups\xiaofeiyu-userdata-20261215-040327`：约 608 MiB / 2150 文件。
+  - `Partitions` 542.5 MiB：`yuketang-default` 414.4 MiB（`Cache` 247.35 + `Code Cache` 164.01）、`chaoxing-default` 120.3 MiB（`Code Cache` 75.49 + `Cache` 42.97）、`chaoxing-acc-test` 7.9 MiB。
+  - `logs` 51.8 MiB（单日日志在长进程里超过 8 MiB，轮转只在打开写流时检查一次）；GPU/Shader 等根部缓存约 14 MiB；catalog/设置/登录记录只有几百 KB。
+- 结论：大头是内置浏览器按账号分区的 HTTP/视频缓存和 V8 Code Cache，不是课表或账号；长期使用、多账号、看长视频都会增长。
+
+### 缓存清理
+
+- `main.cjs`：`cacheCleanDays` 默认 7（0/3/7/14/30），`lastCacheCleanAt` 记录上次清理；启动 60 秒后检查一次、每小时再检查；到期且无 running/paused/stopping 任务、无登录窗口时执行。`CP_DISABLE_CACHE_AUTO=1` 可关调度供测试。
+- `clearBrowserCaches()` 对 defaultSession 与 `Partitions` 下每个分区调用 `clearCache`、`clearCodeCaches({})`、`clearStorageData({storages:['shadercache','cachestorage']})`、`clearSharedDictionaryCache`、`clearHostResolverCache`；不动 `logs`、`runtime`、`catalog`、`settings`、`theme`、Cookie/LocalStorage/IndexedDB。
+- `cp:clearCaches` 给设置页「立即清理」按钮使用，返回清理前后大小与 `freedBytes`；设置页「自动清缓存」下拉和「缓存清理」行。
+- 实测（开发版，临时合成课表）：点击立即清理释放 35.0 MB；`auth.json` 字节数前后不变，`main.log` 从 47,633 增至 47,729 字节（只追加未删除）。
+- 实测自动调度（开发版，`lastCacheCleanAt=0`、`cacheCleanDays=7`）：启动约 60 秒后出现 `cache clean (auto)` 日志并更新 `settings.lastCacheCleanAt`；当时缓存已被手动清空所以 `freedBytes=0`。
+
+### 一键卸载
+
+- 新增 `packages/desktop/main/uninstall-main.cjs`：生成带路径参数的 PowerShell 卸载脚本，写入带 BOM 的临时 `.ps1`，用已验证可行的「同步 EncodedCommand 启动器 → Start-Process」脱离 Electron 进程树；等 pid 退出后删程序文件/安装目录、`DATA_DIR`、桌面快捷方式（仅在 `.lnk` 目标叶名为 `XiaoFeiYu.exe` 时），写 `%TEMP%\xiaofeiyu-uninstall.log`，用 WScript.Shell Popup 提示成败。
+- 安全约束：只在 `app.isPackaged` 下允许；便携 exe 通常只删 exe 本身，只有目标目录确实是 `resources/app/package.json` 且 `name=xiaofeiyu` 的完整目录时才递归删目录；无关文件和其它快捷方式不碰。
+- 设置页新增「卸载」面板与确认弹窗，列出将删除的程序本体、`%APPDATA%\xiaofeiyu`（含日志/诊断）、桌面快捷方式；确认后调用 `cp:uninstall`，主进程 600ms 后退出。
+- 验证：
+  - UI：设置页新增「自动清缓存 / 缓存清理 / 彻底卸载」；清理按钮返回 35.0 MB；卸载确认框可打开并取消。
+  - 沙箱实测 `launchUninstallHelper`（假 pid、临时 data/exe/两个快捷方式）：脚本删除 data、exe、目标为 `XiaoFeiYu.exe` 的快捷方式与日志 `DONE`；无关文件和指向其它目标的 `other.lnk` 保留。
+  - 注意：直接对无 BOM UTF-8 文件用 Windows PowerShell `-File` 执行会因中文编码解析失败；实际路径使用 BOM `.ps1`，已规避。
+- 打包版实测（安装目录 v1.0.11，`CP_DISABLE_CACHE_AUTO=1`）：`app.info.version=1.0.11`，真实登录态和 76 门课可见；设置页出现「自动清缓存 / 缓存清理 / 彻底卸载」，立即清理返回 0 B（缓存已在前一轮清空），日志保留；卸载确认框可打开并取消，未执行真实卸载。
+- 产物：`release/out/XiaoFeiYu-1.0.11.exe`，113,167,780 字节，SHA-256 `36F4D599DC009AE62C0C9ADC0741DC1C39BF17F39F0769C0BA486F999580BFE2`；`SHA256SUMS.txt` 同步在仓库根目录和 `release/out`。
+- README 三张截图更新到 v1.0.11：课程页用合成 12 门示例课展示搜索框（实测过滤/全选结果/切换平台清空）；设置页展示新缓存清理行和默认勾选；刷课台沿用旧示例图仅替换版本标签。测试用的 auth/catalog/settings 已从备份恢复。
+
+## 60. v1.0.12：刷课台知识点手动跳转与多课程分组（2026-12-18）
+
+### 设计
+
+- 用户需求：刷课台左侧知识点列表可点击跳转；多课程任务在每门课第一个知识点上方显示课程名标签（类似 DSH 模型列表分组）。
+- 数据模型：`TaskPlanEvent.nodes` 每项增加 `courseId/courseName`；`TaskNodeEvent` 增加 `skipped?`。前端 `TaskView` 按 `courseId` 变化插入 `.task__course-label`，仅在多课程时显示分组标题。
+- 跳转：新增 `task.jump` RPC → `jumpTask(platform, courseId, key)`：当前任务置 `jumping`、状态 stopping、abort 当前循环（保持界面停在刷课台）；待旧循环收尾后以原 `lastOptions + startAt` 重新 `startTask`。
+- `runLoop` 在 `startAt` 时强制重新扫描（`getScan(..., true)`）；共享纯函数 `resolvePlanStart(list, startAt)` 计算：目标课程/节点下标、前缀跳过列表、目标后缀及自检 allow 集合。前缀节点发 `task.node {ok:true, skipped:true}`；`done` 初始值 = 前缀节点数，预计剩余只算目标后缀及后续课程；`courseStats.planDone` 初始包含目标课程内的前缀跳过数。
+- 执行：目标课程通过 `onlyKeys` 只跑目标后缀（学习通/雨课堂 runner 都支持 `onlyKeys`）；后续课程正常执行。收尾自检从目标课程开始：目标课程按 allow 集合过滤 pending/again 或 Yuketang leaves，后续课程照常；被跳过的前缀不会被自检补回来。
+- 前端：`TaskView` 列表项改成可点击按钮，未完成或 skipped 且任务 running/paused、非 busy 时可点；已完成项禁用；skipped 项显示「–」和 `task__item--skipped`；点击调用 `task.jump`，`runBusyByP` 在请求期间为 true。列表标题旁加「点击可跳转」提示。
+- 设置里「停止后清缓存」说明已澄清：停止时只清当前激活账号的 HTTP/视频缓存（`session.clearCache` → main `clearPartition scope=cache` → `ses.clearCache()`）；它与 v1.0.11 的定时/手动全量可重建缓存清理独立，不冲突，也不清 Code Cache/日志/登录态。实测调用 `session.clearCache(chaoxing)` 日志出现 `cleared partition chaoxing-default scope=cache`，学习通仍为已登录且 76 门课可见。
+
+### 验证
+
+- 新增 `packages/core/test/jump-plan.test.mjs` 3 项（无跳转全量、跨课程/同课程前缀与 allow 集合、无效目标 NOT_FOUND）；单测总数 25 项通过；typecheck/build/scrub 通过。
+- UI 布局与跳转链路尚未在真实多课程刷课任务上端到端观察；需用户实测点击跳转与课程分组（建议选两门短课测试）。
+- 版本升到 v1.0.12；README/CHANGELOG/关于页/架构同步。
+- 打包产物：`release/out/XiaoFeiYu-1.0.12.exe`，113,171,301 字节，SHA-256 `E0C386751BC0475B509E09D0DF34493AE0E63EF7354E95CE2C1125EB59A36A5D`；`D:\Program Files\XiaoFeiYu` 已同步 1.0.12。
+- 打包版实测：`app.info.version=1.0.12`；空闲时调用 `task.jump` 返回 `{ok:false, code:'PLATFORM', error:'当前没有可跳转的任务'}`；学习通仍为已登录、76 门课可见（登录窗口与缓存修复未回退）。真实多课程刷课中的点击跳转和分组渲染仍需用户实测。
+
+## 61. v1.0.13：检测用户正在使用自动让路、全量自检与手动跳过提醒（2026-12-19）
+
+### 用户确认的信号
+
+- 学习通允许多设备同时登录；只有同时打开多门课程时会把旧课程页挤掉，账号不会退出。
+- 被挤时旧页面先出现 `https://detect.chaoxing.com/api/monitor_temp?...`（`mes=您的账号于...登入章节页面。多终端登录...`），随后落到 `https://i.mooc.chaoxing.com/space/index?t=...`。
+- 旧行为：刷课页被挤回首页后 runner 不知道，只看到视频停滞，走 16→8→4→2 降速重试；登录态仍在。
+- 用户要求：检测到用户正在使用时暂停，用户停止使用后自动继续；不要弹“被挤回首页”文案。
+- 用户手动跳过的节点不自动补刷，但结束时必须列出并允许用户选择补刷或直接确认完成。
+
+### 实现
+
+- 学习通 runner 新增 `REMOTE_USE_RE = /detect\.chaoxing\.com\/api\/monitor_?temp|i\.mooc\.chaoxing\.com\/space\/index/i`、`isRemoteUseUrl()` 和 `remoteUseError()`；在 `assertPageUsable`、`waitFrame`、`fetchChapterHtml` 轮询、`playVideo` 每轮采样检查 URL，命中抛 `CoreError('REMOTE_USE')`；runCourse 主 catch 对 `REMOTE_USE` 原样上抛，不按节点异常吞掉。
+- 任务层 `markRemoteYield`：`st.paused=true`、`pauseReason='remote-use'`、保存 `resumeAt`、abort 当前 AbortController；初始扫描 catch 直接 return，课程任务 catch break；不降速、不计失败、不触发重建/人工验证/自检。
+- 自动让路：startTask finally 发现 `paused + remote-use` 时 `scheduleRemoteResume`。首次等待 15 分钟（可用 `CP_YIELD_FIRST_WAIT_MS` 改，测试用），失败后 30、60 分钟，最多 3 次；`autoResumeFromYield` 以 `startAt.reason='resume'` 从当前节点重新开始。手动「继续」立即恢复并清零计数；`finishNode` 成功也清零计数；stop/jump/新任务会清定时器。
+- `TaskState` 事件新增 `pauseReason/autoResumeAt/manualSkipped/failedNodes/selfCheckFixed/selfCheckError`。渲染层 `yieldByP` 显示用户指定文案「检测到用户正在使用，暂停刷课，用户停止使用将自动继续刷课」+ 下次自动尝试时间；`doneModal` 显示自检补刷成功数、失败列表、手动跳过列表，按钮「补刷跳过的 N 个」和「确认完成」。
+- `startAt.reason`：`jumpTask` 标 `manual`；自动/手动 resume 标 `resume`。`runLoop` 仅对 manual 前缀写入 `st.manualSkipped`；resume 前缀不写，自检会核对。`resolvePlanStart` 的 prefix 仍用于 UI 跳过显示和计划偏移。
+- 全量自检：Chaoxing/Yuketang 自检循环都从 `ci=0` 遍历全部已选课程；先剔除 `manualSkipped` 作为 `manualPending`，其余节点自动补刷最多两轮（2x）；两轮后仍未通过归入 `failedNodes`，手动跳过归入 `manualSkippedPending`。`selfCheckError` 标记自检中断；`allDone = failedNodes.length===0 && !selfCheckError`。手动跳过的节点不计入 `remaining`（remaining 只统计失败节点）。
+- `task.retrySkipped` → `retryManualSkipped(platform)`：按 manualSkipped 所在课程构造 `courseIds + onlyKeys`，从 map 中移除这些 key 后以 `keepSkips:true` 启动；失败时按普通节点自检，不再被当作手动跳过。
+- 相关文件：`packages/core/src/adapters/chaoxing/runner.ts`、`packages/core/src/task.ts`、`packages/core/src/planStart.ts`、`packages/core/src/rpc/server.ts`、`packages/core/src/service.ts`、`packages/shared/src/index.ts`、`packages/desktop/renderer/src/App.tsx`、`styles.css`。
+
+### 验证
+
+- typecheck/build/测试/scrub 通过；单测 27 项（新增 `isRemoteUseUrl` 和 `nextRemoteYieldDelayMs`）。
+- 学习通夹具 E2E：`D:\DSH\work\course-e2e\cx-remote-use-e2e.cjs` 在 cards iframe 出现后把主页面跳到 `https://i.mooc.chaoxing.com/space/index?t=1`，`runCourse` 抛出 `REMOTE_USE 检测到用户正在使用学习通，暂停刷课`；脚本退出码 0。
+- 原有学习通夹具回归 `cx-fixture-e2e.cjs`：`ASSERTIONS ALL PASSED`（已看过的节点、文档、作业残留、16x→2x 降速、下一门重新 x16 等未回退）。
+- 渲染层 UI 模拟：`v113-ui-sim.cjs` 通过主进程 `webContents.send('cp:event', ...)` 注入 paused(remote-use) 和 done(manualSkipped+failedNodes) 事件；截图 `v113-yield-sim.png` / `v113-done-sim.png` 验证了文字、列表和按钮。
+- **尚未进行真实账号端到端验证**：自动让路需要用户实际在另一台设备打开章节页触发 monitor_temp；自动续刷 15/30/60 分钟退避也需要真实等待或设置 `CP_YIELD_FIRST_WAIT_MS` 缩短测试。平台没有发现“其他设备仍在使用”的被动查询接口，当前自动继续是按等待时间保守重试，不是真正探测用户空闲；若用户仍在使用，自动尝试可能再次挤掉对方的课，这一点需真实验证后再调整。
+- 真实完成弹窗中的“补刷跳过的 N 个”仍依赖真实任务与真实账号，未在真实数据上点击验证；UI 模拟已验证按钮渲染。
+- 版本 v1.0.13；打包产物 `release/out/XiaoFeiYu-1.0.13.exe`，113,178,341 字节，SHA-256 `DBC5283776F1BBB0B8C75E5207265F2D7FC39BDDD2E099F0BDBCABB993A294DD`；`SHA256SUMS.txt` 已同步；`D:\Program Files\XiaoFeiYu` 已同步 1.0.13。
+
+## 62. v1.0.14：自动续刷开关与作业/题目不计入视频失败（2026-12-19）
+
+### 用户反馈
+
+- 希望在设置里加开关，控制“检测到用户占用后自动等待重试”还是“只暂停，等手动继续”。
+- 担心完成弹窗的失败列表会包含没做的题目/作业，导致自动补刷两轮仍显示未完成。
+
+### 实现
+
+- 设置：`AppSettings/DEFAULT_SETTINGS` 增加 `autoResumeAfterUse`（主进程、渲染层默认 true）；设置 → 通用新增行「用户占用时自动续刷」，开=自动等待并重试续刷，关=只暂停等我手动点继续；说明标注对下次开始刷课生效。
+- 透传：`doStart` 的 `prefs` 增加 `autoResumeAfterUse`；`TaskPrefs` 增加同名字段；`scheduleRemoteResume` 在 `st.lastOptions.prefs.autoResumeAfterUse === false` 时只记录日志、不设置 `autoResumeAt`、不创建定时器、不增加重试计数。用户手动继续仍走 `resumeTask`，从当前节点恢复。
+- 视频/题目分离：chaoxing runner 新增纯函数 `classifyPendingAttachments(atts)`，返回 `{videoPending, workPending}`；视频未过（!isPassed 或 playTime<98%）才 videoPending，workPending 只认 `type==='work' && !isPassed`。新增 `auditPendingNodes()` 返回 `{videoKeys, workKeys}`；`listPendingVideoNodes()` 保留为只返回 videoKeys 的兼容包装。
+- 自检：Chaoxing self-check 改用 `auditPendingNodes`，只用 videoKeys 参与自动补刷/失败列表，workKeys 汇总为 `otherPendingCount`；完成事件新增 `otherPendingCount`，完成弹窗单独显示「另有 N 个作业/题目类任务点未做：不自动处理，也不计入视频失败」，并明确“失败列表只统计视频任务点”。Yuketang 分支 otherPendingCount 保持 0。
+- 例子：纯 work 未做 → 只在 otherPendingCount 提示；video 已过 + work 未做 → 同样只提示作业；video 未过 + work 未做 → 只列为视频失败并补刷，视频通过后 work 不再算失败。
+- 文档：README 增加开关与作业/题目 FAQ；ARCHITECTURE 更新；关于页更新；设置截图重新拍摄以显示新开关；版本 v1.0.14。
+
+### 验证
+
+- `pnpm run build:core`、typecheck、build、scrub、`pnpm test` 通过；单测 28 项（新增 `unfinished quiz/work nodes are separated from unfinished video nodes`）。
+- 设置截图：`v114-settings-shot.cjs` 验证 v1.0.14 设置页有「用户占用时自动续刷」行，截图已替换 README 设置图。
+- 未用真实账号验证：关闭自动续刷后实际被挤时只暂停不重试；自动/手动续刷配合新开关的端到端行为；真实账号下纯题目节点的 actual audit 计数。
+- 打包产物：`release/out/XiaoFeiYu-1.0.14.exe`，113,177,956 字节，SHA-256 `C8513CA0A11702C5155C1147C6BD53EA5FCAD68DFD6C7F233F001251740F2480`；SHA256SUMS/README/docs/DISTRIBUTION 已同步；`D:\Program Files\XiaoFeiYu` 已同步 1.0.14；未 commit/push/发布。
+
+## 63. v1.0.15：7 天任务点跳过缓存（2026-12-19）
+
+### 需求
+
+- 每次刷课结束、手动终止或软件直接关闭时，记录本次刷过的课程中已发现的视频/文档/PPT（除题目外的内容）已刷完、但因题目没做仍显示“任务点未完成”的章节任务点。
+- 下次刷这些课扫描任务点时直接跳过这些任务点。缓存 7 天；“和自动清缓存功能放一块”，但不能被“停止后清缓存”清掉。
+
+### 实现
+
+- 新增 `packages/core/src/taskSkipCache.ts`：文件 `runtime/task-skip-cache.json`（不属于浏览器缓存），格式 `{version:1,entries:[{platform,account,courseId,key,title,savedAt}]}`；TTL 7×24h。按 platform+account+courseId+key 去重/隔离；只在首次记录写 savedAt，重复发现不延长 7 天有效期；每次写临时文件后 rename，同步写盘。读取时过滤过期条目。
+- 记录时机：
+  - Chaoxing `doNode` 在已看完视频早退分支也计算 `work`（DOM 检测作业/测验 + work 附件）；正常节点结束已有 DOM work 标记。
+  - runLoop 的 Chaoxing `onNodeFinished`（主流程 + 自检补刷）调用 `recordCompletedWorkNode`：`result.ok && result.work && (result.videos>0 || result.docs>0)` → 写入跳过缓存；因此视频+作业、文档/PPT+作业的完成节点会记录；纯作业节点 result.ok=false 不记录；视频未通过不记录。
+  - 自检审计新增 `cacheWorkKeys`（`hasNonWorkContent` 为 true 且无 pending 视频/其他非题目内容、但 workPending 的节点）；用 `recordAuditWorkCache` 兜底记录，且排除 manualSkipped 和已缓存 key。纯作业节点 hasNonWorkContent=false，不会被缓存。
+- 应用：runLoop 扫描完课程后、计算 total/resolvePlanStart 前，按当前账号读取每门课的缓存 key，从 `sc.plan` 过滤；日志记录“缓存：跳过 … 个任务点”。自检 audit 的 videoKeys/workKeys/cacheWorkKeys 同样按缓存集合过滤，避免缓存节点再次进入失败/作业提示。缓存只作用于 chaoxing。
+- 防止误删：新文件在 `runtime`，`clearPartition scope=cache`（停止后清缓存）只调用 `ses.clearCache()`，不碰该文件；主进程 `runCacheClean`（自动/手动浏览器缓存清理）在清除浏览器缓存后调用 `pruneTaskSkipCache()`，只删除超过 7 天的过期项，保留有效记录。
+- 设置页缓存区域增加“任务点跳过缓存”说明行；README 数据树/FAQ、ARCHITECTURE、关于页、CHANGELOG 已更新；版本 v1.0.15。
+
+### 验证
+
+- typecheck、build、scrub、`pnpm test` 通过；单测 30 项：新增 `task-skip-cache.test.mjs` 两项（7 天过期、账号/课程隔离、重复发现不延长有效期）及 classifyPendingAttachments 的 hasNonWorkContent/文档 pending 断言。
+- README 设置截图重新拍摄，确认设置页缓存区域有「任务点跳过缓存」行；三张截图标号更新到 v1.0.15。
+- **未做真实账号端到端**：实际课程中视频/文档已刷但题目未做节点是否都进入缓存、下次扫描是否跳过、停止/直接关闭后的真实落盘、真实 7 天过期；需要用户实测。
+- 打包产物：`release/out/XiaoFeiYu-1.0.15.exe`，113,170,163 字节，SHA-256 `42E4ABBE4D0CA5CEA40C864F1B89E1B6E204C95EA575F18ACFB629FF19967CE1`；`D:\Program Files\XiaoFeiYu` 已同步 1.0.15；未 commit/push/发布。
+
+## 64. v1.0.16：自动续刷设置移到学习通、课程页快捷入口与开刷前提醒（2026-12-19）
+
+- 界面调整：
+  - 把「用户占用时自动续刷」整行从「通用」移到「设置 → 学习通」（panel 加 id `settings-chaoxing`），未改设置字段与默认值。
+  - `RunPanelProps` 增加 `autoResumeAfterUse` 与 `onOpenAutoResumeSetting`；runProps 从 settings 透传；学习通平台在 `.run__actions` 的倍速下拉和开始刷课按钮左侧渲染 `.run__setting-link`（文字「占用时：自动续刷/手动继续」）。点击调用 `openChaoxingSettings`：setPage('settings') 后延迟滚动到 `#settings-chaoxing`。
+  - confirmStart 弹窗在学习通说明后增加：确实需要在别处使用会暂停、不降速/不判失败；设置里可切换自动重试或只手动继续；仍建议不要同时占用。所有平台共用一行：「不要开着 VPN 使用，否则视频无法加载或播放中断。」
+  - 关于页注意事项同步加入自动续刷建议与 VPN 提示。README/CHANGELOG/ARCHITECTURE 更新；版本 v1.0.16。
+- 验证：
+  - dev UI 测试 `v116-ui-check.cjs`：学习通页 `.run__setting-link` 存在且为 `.run__actions` 第 1 个子元素（位于 `.run__rate` 和开始按钮左侧），文字「占用时：自动续刷」；点击后 header 变「小肥鱼刷课 · 设置」，设置面板 `#settings-chaoxing` 含该行、通用 panel 不含该行。
+  - 设置截图重拍；三张截图标号 v1.0.16。
+  - typecheck、build、scrub、30 项单测通过；打包版启动 version=1.0.16；安装目录已同步。
+- 打包产物：`release/out/XiaoFeiYu-1.0.16.exe`，113,181,437 字节，SHA-256 `B8829E3C87FFDCCF7F7527C52960182BC41AD865343D8E8484222F4EC2680424`；`SHA256SUMS.txt`/README/docs/DISTRIBUTION 已同步；未 commit/push/发布。
+
+## 65. v1.0.17：自动续刷改为下拉选项 + 微信分发 v1.0.8 文件排查（2026-12-19）
+
+### UI
+
+- 用户要求不要复选框开关，改成“点击展开的选项卡，和倍速选项卡一个逻辑”，并加详细说明。
+- 实现：设置 → 学习通的「用户占用时自动续刷」行改为 `<select className="select">`，选项：`auto`=自动等待并重试续刷，`manual`=只暂停，等我手动点继续；映射到 `settings.autoResumeAfterUse`（true/false），字段和默认值不变。
+- 选项下新增 `row__v--stack` 详细说明（检测逻辑、15/30/60 分钟退避最多 3 次、可随时手动继续、手动模式不自动重进课程、平台没有空闲状态查询接口、修改对下次开始刷课生效）。
+- 学习通页面底部倍速/开始刷课左侧快捷链接保持，显示当前选项「占用时：自动续刷/手动继续」。
+
+### v1.0.8 微信分发问题排查
+
+- 用户提供出问题文件 `D:\Program Files (x86)\XiaoFeiYu-1.0.8.exe`。
+- 实测：大小 113,161,775 字节；SHA-256 `06C81355B1755412726621FAD37CDEEAED621B25FB9C7F7EEBE874EC3BA96185`；版本信息 1.0.8；PE 头 MZ 正常、无签名。
+- GitHub Releases API 返回 v1.0.8 附件同样 113,161,775 字节、digest `sha256:06c81355b1755412726621fad37cdeeaed621b25fb9c7f7eebe874ec3ba96185`；`docs/SESSION-HANDOFF` 记录的 v1.0.8 产物大小/hash 一致。因此该文件与官方 GitHub v1.0.8 逐字节一致，不是微信传文件损坏。
+- 旧代码根因（见 DEV-NOTES 第 57 节）：v1.0.8 `main.cjs` 固定 CDP 端口 9333（`Number(process.env.CP_REMOTE_DEBUG || ... || 9333)`），端口被占时 Electron 调试端点不可用；`resolveHostPage`/`connectElectronHost` 首次就绪等待偏短，慢启动时会报「内置浏览器没起来 / 窗口没有就绪」；旧 Cookie 可能误判。这些在 v1.0.10 起改为动态端口/等待 30 秒/清旧 Cookie/登录检测修复。
+- 结论：微信和 GitHub 下载的同版本字节相同，差异来自运行环境（9333 端口占用、首次启动快慢、已有分区 Cookie/磁盘/杀软扫描等）和版本本身缺陷；GitHub 同版本在别处成功不能说明文件来源有差异。建议升级当前版本，若最新版仍报错导出诊断日志。
+
+### 验证
+
+- dev UI `v117-ui-check.cjs`：`#settings-chaoxing` 行存在、select 两个选项、当前值 auto、复选框数量 0、详细说明 221 字符且含“15 分钟/最多 3 次”。
+- typecheck、build、scrub、30 项单测通过；设置截图重拍；打包版 version=1.0.17；安装目录同步。
+- 打包产物：`release/out/XiaoFeiYu-1.0.17.exe`，113,172,371 字节，SHA-256 `9EBC73D453FA5D3FF68EE323B0FEB563C9271937942E6B6A8D6BD247A05FFF5B`；SHA256SUMS/README/docs/DISTRIBUTION 已同步。
+
+## 66. v1.0.18：设置说明精简、课程页同步下拉、默认 2x 与保险档位（2026-12-19）
+
+- 用户要求：
+  - 自动续刷说明太细，缩成 4 行用户能看懂的文字，去掉平台接口/保守重试细节。
+  - 学习通课程页的快捷链接改成和设置一样的下拉选项，和倍速一样；在这里改同步改设置。
+  - 全新下载默认倍速改成 2x；去掉 0.75x；1x/1.5x/2x 后加「保险」字样。
+  - 更新设置里倍速策略的老描述，加“若要刷限制实际播放时长的课程建议用 1 或 2x”。
+- 实现：
+  - `DEFAULT_SETTINGS.rateMode` 主进程/渲染层从 `'auto'` 改为 `2`；新装读取默认时生效；已保存设置保持原选择。
+  - `CHAOXING_RATE_PRESETS = [1,1.5,2,4,8,16]`；`cxRateLabel` 在 1、1.5、2 后加「保险」；0.75 从预设移除（自定义输入仍按现有 min=0.5 规则）。
+  - 倍速策略说明改为：开始刷课初始最高倍速；服务端不认会先压 2x 再 1x；限制实际播放时长的课程建议选 1x/1.5x/2x 保险档。
+  - 自动续刷设置下方说明替换为指定的 4 行文案（检测到别处打开任务点暂停 / 自动 15-30-60 最多 3 次 / 手动不自动重进 / 仍建议别同时占用，修改下次生效）。
+  - `RunPanelProps.onOpenAutoResumeSetting` 改为 `onAutoResumeAfterUseChange`；课程页 `run__setting-link` 按钮删除，改成 `select.run__autoresume`（自动等待并重试续刷 / 只暂停，等我手动点继续），onChange 调 `updateSetting({ autoResumeAfterUse })`，与设置下拉同步；`openChaoxingSettings` 不再使用已删除。
+  - CSS 移除 `.run__setting-link`，新增 `.run__autoresume { width:172px }`；README/ARCHITECTURE/CHANGELOG 更新；版本 v1.0.18。
+- 验证：
+  - dev UI `v118-ui-check.cjs`：课程页 `.run__autoresume` 位于 `.run__rate`/开始按钮左侧，两个选项；切到 manual 后 `window.cp.getSettings().autoResumeAfterUse === false`；设置页下拉显示 manual 且无复选框；说明为指定四行文案、不含“查询接口/保守重试”；倍速选项为自动最高/1x 保险/1.5x 保险/2x 保险/4x/8x/16x（无 0.75）；测试结束恢复设置。
+  - typecheck、build、scrub、30 项单测通过；设置截图与三张截图标号 v1.0.18；打包版 version=1.0.18；安装目录同步。
+  - 当前本机 settings.json 的 rateMode=2（未覆盖用户已有设置）；新装默认由 DEFAULT_SETTINGS 控制。
+- 打包产物：`release/out/XiaoFeiYu-1.0.18.exe`，113,165,750 字节，SHA-256 `AF6072575D3627B260465924B70860F6CED3FBB16D288772D65789CF83807D78`；SHA256SUMS/README/docs/DISTRIBUTION 已同步。
+
+
+## 67. 文案与 GitHub 文档同步审计（2026-12-19，v1.0.18 重打包）
+
+- 审计范围：`App.tsx` 全部用户可见文案、README、CHANGELOG、ARCHITECTURE、ACCOUNT-AUDIT、DEV-NOTES、DISTRIBUTION、REVERSE-NOTES 及 CI 配置；历史开发记录保留原样，只在顶部加“当前版本说明”。
+- 已同步：
+  - README：顶部能力说明由“只处理视频任务点”改为“视频/文档/PPT 等非题目任务点”；快速开始、倍速阶梯、每门课初始倍速、首次启动默认（学习通 2x）、收尾自检步骤和“刷完还有未完成”FAQ 同步到全量自检/手动跳过/纯题目不算失败；数据与隐私改为说明有效期缓存过期裁剪、保留 auth.json；任务点跳过缓存与自动续刷下拉已在 README 中。
+  - 关于页：默认倍速（新装 2x）、保险档、自动续刷在设置与课程页双入口同步。
+  - `docs/ACCOUNT-AUDIT.md`：登录检测从旧版“只看 URL”更新为 Cookie/课表接口回执，增加登录前清旧 Cookie 与 `runtime/task-skip-cache.json` 数据项。
+  - `docs/ARCHITECTURE.md`：数据目录加入 `runtime\task-skip-cache.json`，说明浏览器缓存清理只裁剪过期跳过项、不删有效记录。
+  - `docs/DEV-NOTES.md` 顶部增加 v1.0.18 当前版本说明；第 57–66 节为最新变更，前面旧引擎内容标注为历史。
+  - `README.md` 当前文件校验同步为重新打包后的 v1.0.18；`docs/DISTRIBUTION.md` 同步版本/大小/哈希；`SHA256SUMS.txt` 与 `release/out/SHA256SUMS.txt` 同步。
+- 打包：因为关于页文案有改动，v1.0.18 重新打包（版本号未变）：`release/out/XiaoFeiYu-1.0.18.exe`，113,165,750 字节，SHA-256 `AF6072575D3627B260465924B70860F6CED3FBB16D288772D65789CF83807D78`；`D:\Program Files\XiaoFeiYu` 已同步 1.0.18。
+- GitHub 状态：本地 GitHub 文档（README/CHANGELOG/docs）已同步；未 commit/push，GitHub 远端当前仍是 v1.0.8 的旧文档/Release，需用户确认后整体提交推送。
+- 验证：typecheck、build、30 项单测、scrub 通过；打包版启动 version=1.0.18；截图版本标签 v1.0.18。

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type {
   AppInfo, Catalog, CourseRef, LogLine, PlatformId, PlatformState,
-  RpcEvent, RunState, TaskLogEvent, TaskPlanEvent, TaskProgressEvent, UpdateInfo,
+  RpcEvent, RunState, TaskLogEvent, TaskNodeRef, TaskPlanEvent, TaskProgressEvent, UpdateInfo,
 } from '@cp/shared';
 import { bridge, call, type AppSettings, type UpdateProgress } from './bridge';
+import { filterCourses } from '@cp/shared';
 import { DEFAULT_THEME, applyTheme, injectCustomCss, mergeTheme, type Theme } from './theme';
 import logoGif from './assets/logo.gif';
 import logoStatic from './assets/logo-static.png';
@@ -15,20 +16,22 @@ const DEFAULT_SETTINGS: AppSettings = {
   logoAnimated: true,
   notifyOnDone: true,
   clearCacheOnStop: true,
+  autoResumeAfterUse: true,
   sidebarCollapsed: false,
   faceCapture: 'skip',
-  rateMode: 'auto',
+  rateMode: 2,
   nodeGapSec: 3,
   preventSleep: true,
   autoUpdate: true,
   conflictWarning: true,
   showDisclaimer: true,
   videoPane: true,
+  cacheCleanDays: 7,
 };
 
 /** 学习通可选倍速：自动 + 常规档位 + 几个更保守的低速保险档（雨课堂不使用这些档位） */
-const CHAOXING_RATE_PRESETS: number[] = [0.75, 1, 1.5, 2, 4, 8, 16];
-const cxRateLabel = (n: number) => n + 'x' + (n === 0.75 || n === 1.5 ? ' 保险' : '');
+const CHAOXING_RATE_PRESETS: number[] = [1, 1.5, 2, 4, 8, 16];
+const cxRateLabel = (n: number) => n + 'x' + (n === 1 || n === 1.5 || n === 2 ? ' 保险' : '');
 import { UI_PLATFORMS, uiPlatform } from './platforms';
 
 type PageId = PlatformId | 'settings' | 'disclaimer' | 'support' | 'community' | 'about';
@@ -131,10 +134,12 @@ interface RunPanelProps {
   onPause: () => void;
   onResume: () => void;
   onStop: () => void;
+  autoResumeAfterUse: boolean;
+  onAutoResumeAfterUseChange: (v: boolean) => void;
 }
 
 function RunPanel(props: RunPanelProps) {
-  const { platform, selectedCount, estimate, estimating, state, progress, error, logs, busy, rateMode, onRateMode } = props;
+  const { platform, selectedCount, estimate, estimating, state, progress, error, logs, busy, rateMode, onRateMode, autoResumeAfterUse, onAutoResumeAfterUseChange } = props;
   const [open, setOpen] = useState(true);
   const [onlyError, setOnlyError] = useState(false);
   const [pinned, setPinned] = useState(true);
@@ -186,6 +191,17 @@ function RunPanel(props: RunPanelProps) {
           )}
         </div>
         <div className="run__actions">
+          {platform === 'chaoxing' ? (
+            <select
+              className="select run__autoresume"
+              value={autoResumeAfterUse ? 'auto' : 'manual'}
+              title="用户在别处打开学习通任务点时：自动等待重试，还是只暂停等手动继续"
+              onChange={(e) => onAutoResumeAfterUseChange(e.target.value === 'auto')}
+            >
+              <option value="auto">自动等待并重试续刷</option>
+              <option value="manual">只暂停，等我手动点继续</option>
+            </select>
+          ) : null}
           {platform === 'chaoxing' ? (
             <select
               className="select run__rate"
@@ -427,23 +443,28 @@ function PlatformView(props: {
   selected: Set<string>;
   busy: string | null;
   onToggle: (id: string) => void;
-  onToggleAll: (on: boolean) => void;
+  onToggleAll: (on: boolean, ids?: string[]) => void;
   onRefresh: () => void;
   onLogin: () => void;
+  onCancelLogin: () => void;
   onOpenAccounts: () => void;
   run: RunPanelProps | null;
   scan: Record<string, ScanProgress>;
   onSyncAll: () => void;
 }) {
-  const { platform, state, catalog, selected, busy, onToggle, onToggleAll, onRefresh, onLogin, onOpenAccounts, run, scan, onSyncAll } = props;
+  const { platform, state, catalog, selected, busy, onToggle, onToggleAll, onRefresh, onLogin, onCancelLogin, onOpenAccounts, run, scan, onSyncAll } = props;
   const courses = (catalog ? catalog.courses : []).map(c => {
     // estimate 回来的是 courseid，课程 id 是 "courseid:clazzid"，别拿错了
     const s = scan[c.ref.courseid] || scan[c.id];
     // 平台接口不给进度时，用勾选后扫出来的真实进度覆盖
     return s ? { ...c, progress: { done: s.done, total: s.total, pct: s.total ? Math.round((s.done / s.total) * 1000) / 10 : 0 } } : c;
   });
+  const [query, setQuery] = useState('');
+  useEffect(() => { setQuery(''); }, [platform.id]);
+  const searching = query.trim().length > 0;
+  const visibleCourses = filterCourses(courses, query);
   const hasCourses = courses.length > 0;
-  const allOn = hasCourses && courses.every(c => selected.has(c.id));
+  const allOn = visibleCourses.length > 0 && visibleCourses.every(c => selected.has(c.id));
 
   return (
     <>
@@ -460,10 +481,10 @@ function PlatformView(props: {
           {state && state.loggedIn ? <span className="header__auth">已登录 {state.account || ''}</span> : null}
           {state && state.loggedIn ? (
             <button className="btn" onClick={onOpenAccounts}>切换账号</button>
+          ) : busy === 'login' ? (
+            <button className="btn" onClick={onCancelLogin}>取消登录</button>
           ) : (
-            <button className="btn" onClick={onLogin} disabled={busy === 'login'}>
-              {busy === 'login' ? '等待登录…' : '登录'}
-            </button>
+            <button className="btn" onClick={onLogin} disabled={busy === 'catalog'}>登录</button>
           )}
           <button className="btn btn--primary" onClick={onRefresh} disabled={busy === 'catalog'}>
             {busy === 'catalog' ? '读取中…' : '刷新课表'}
@@ -480,8 +501,8 @@ function PlatformView(props: {
               点下面的按钮会弹出一个浏览器窗口，在里面扫码登录，登录成功后窗口会自动关闭。
             </div>
             <div className="empty__actions">
-              <button className="btn btn--primary" onClick={onLogin} disabled={busy === 'login'}>
-                {busy === 'login' ? '等待登录…' : '去登录'}
+              <button className="btn btn--primary" onClick={busy === 'login' ? onCancelLogin : onLogin}>
+                {busy === 'login' ? '取消登录' : '去登录'}
               </button>
             </div>
             {state && state.error ? <div className="empty__err">{state.error}</div> : null}
@@ -490,11 +511,27 @@ function PlatformView(props: {
           <>
             <div className="listbar">
               <label className="checkall">
-                <input type="checkbox" checked={allOn} onChange={() => onToggleAll(!allOn)} />
-                全选
+                <input type="checkbox" checked={allOn} onChange={() => onToggleAll(!allOn, visibleCourses.map(c => c.id))} />
+                {searching ? '全选结果' : '全选'}
               </label>
+              <div className="course-search">
+                <input
+                  className="course-search__input"
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') { setQuery(''); (e.target as HTMLInputElement).blur(); }
+                  }}
+                  placeholder="搜索课程名、教师或课程号"
+                  aria-label="搜索课程"
+                />
+                {query ? (
+                  <button type="button" className="course-search__clear" title="清除搜索" aria-label="清除搜索" onClick={() => setQuery('')}>×</button>
+                ) : null}
+              </div>
               <span className="listbar__meta">
-                {courses.length} 门课 · 账号 {catalog ? catalog.account : '-'} · 更新于 {catalog ? new Date(catalog.fetchedAt).toLocaleString() : '-'}
+                {searching ? <>找到 <b>{visibleCourses.length}</b> / {courses.length} 门课</> : <>{courses.length} 门课</>} · 账号 {catalog ? catalog.account : '-'} · 更新于 {catalog ? new Date(catalog.fetchedAt).toLocaleString() : '-'}
                 <button
                   className="btn btn--tiny"
                   style={{ marginLeft: 10 }}
@@ -505,7 +542,12 @@ function PlatformView(props: {
               </span>
             </div>
             <div className="courses">
-              {courses.map(c => (
+              {visibleCourses.length === 0 ? (
+                <div className="course-search-empty">
+                  <b>没有匹配「{query.trim()}」的课程</b>
+                  <span>试试课程名、教师或课程号；清空搜索可查看全部 {courses.length} 门课。</span>
+                </div>
+              ) : visibleCourses.map(c => (
                 <CourseRow key={c.id} course={c} checked={selected.has(c.id)} onToggle={onToggle} />
               ))}
             </div>
@@ -557,8 +599,9 @@ interface TaskViewProps {
   state: RunState;
   progress: TaskProgressEvent | null;
   plan: TaskPlanEvent | null;
-  nodeStates: Record<string, { ok: boolean; reason?: string }>;
+  nodeStates: Record<string, { ok: boolean; reason?: string; skipped?: boolean }>;
   humanHint: string | null;
+  yieldInfo: { pauseReason?: 'manual' | 'remote-use'; autoResumeAt?: number } | null;
   showVideo: boolean;
   onToggleVideo: () => void;
   fullscreen: boolean;
@@ -570,12 +613,13 @@ interface TaskViewProps {
   onPause: () => void;
   onResume: () => void;
   onStop: () => void;
+  onJump: (courseId: string, key: string) => void;
   onBack: () => void;
 }
 
 /** 刷课台：开始刷课后主区切到这里，实时显示在刷什么、刷到哪 */
 function TaskView(props: TaskViewProps) {
-  const { platform, account, state, progress, plan, nodeStates, humanHint, showVideo, onToggleVideo, fullscreen, onToggleFullscreen, error, logs, courseProgress, busy } = props;
+  const { platform, account, state, progress, plan, nodeStates, humanHint, yieldInfo, showVideo, onToggleVideo, fullscreen, onToggleFullscreen, error, logs, courseProgress, busy, onJump } = props;
   const paneRef = useRef<HTMLDivElement | null>(null);
 
   // 内置浏览器宿主已经由主进程嵌在主窗口里；这里只同步视频片相对主窗口的矩形。
@@ -619,6 +663,8 @@ function TaskView(props: TaskViewProps) {
   }, [platform, account, showVideo, state]);
   const nodes = plan ? plan.nodes : [];
   const activeIdx = progress ? progress.done : 0;
+  const multiCourse = new Set(nodes.map(n => n.courseId || '')).size > 1 || (!!progress && (progress.courseCount || 0) > 1);
+  let lastCourseId: string | null = null;
   const [showLogs, setShowLogs] = useState(false);
   const p = UI_PLATFORMS.find(x => x.id === platform);
   const running = state === 'running';
@@ -668,25 +714,43 @@ function TaskView(props: TaskViewProps) {
       <div className={'content task' + (fullscreen ? ' task--fullscreen' : '')}>
         <div className="task__grid">
           <div className="task__list">
-            <div className="task__label">知识点（{nodes.length}）</div>
+            <div className="task__label task__label--list">
+              知识点（{nodes.length}）
+              {(state === 'running' || state === 'paused') ? <span className="task__jump-hint">点击可跳转</span> : null}
+            </div>
             <div className="task__listbody">
               {nodes.length === 0 ? <div className="dim task__empty">正在扫描课程…</div> : null}
               {nodes.map((n, i) => {
                 const st = nodeStates[n.key];
-                const isDone = st ? st.ok : i < activeIdx;
-                const isFailed = !!st && !st.ok;
+                const isSkipped = !!st && !!st.skipped;
+                const isDone = !isSkipped && (st ? st.ok : i < activeIdx);
+                const isFailed = !isSkipped && !!st && !st.ok;
                 const isCurrent = !st && i === activeIdx;
+                const showCourse = multiCourse && n.courseId !== lastCourseId;
+                if (showCourse) lastCourseId = n.courseId;
+                const canJump = !busy && !isDone && (state === 'running' || state === 'paused');
+                const tip = isSkipped
+                  ? n.title + '（已跳过，点击从这里开始刷）'
+                  : isDone
+                    ? n.title + '（已完成）'
+                    : n.title + (canJump ? '（点击从这里开始刷）' : '');
                 return (
-                  <div
-                    key={n.key + i}
-                    className={'task__item'
-                      + (isCurrent ? ' task__item--on' : '')
-                      + (isDone ? ' task__item--done' : '')
-                      + (isFailed ? ' task__item--failed' : '')}
-                    title={st && !st.ok && st.reason ? n.title + '（' + st.reason + '）' : n.title}
-                  >
-                    <span className="task__item-idx">{isDone ? '✓' : isFailed ? '×' : i + 1}</span>
-                    <span className="task__item-title">{n.title}</span>
+                  <div key={n.key + i} className="task__group">
+                    {showCourse ? <div className="task__course-label" title={n.courseName}>{n.courseName || '未命名课程'}</div> : null}
+                    <button
+                      type="button"
+                      className={'task__item'
+                        + (isCurrent ? ' task__item--on' : '')
+                        + (isDone ? ' task__item--done' : '')
+                        + (isFailed ? ' task__item--failed' : '')
+                        + (isSkipped ? ' task__item--skipped' : '')}
+                      title={tip}
+                      disabled={!canJump}
+                      onClick={() => { if (canJump) onJump(n.courseId, n.key); }}
+                    >
+                      <span className="task__item-idx">{isDone ? '✓' : isSkipped ? '–' : isFailed ? '×' : i + 1}</span>
+                      <span className="task__item-title">{n.title}</span>
+                    </button>
                   </div>
                 );
               })}
@@ -705,7 +769,9 @@ function TaskView(props: TaskViewProps) {
           {showVideo ? (
             <div className="task__video-card" ref={paneRef}>
               <div className="task__frame task__frame--empty" />
-              {fullscreen && humanHint ? (
+              {fullscreen && state === 'paused' && yieldInfo?.pauseReason === 'remote-use' ? (
+                <div className="task__fullscreen-hint">{yieldInfo.autoResumeAt ? '检测到用户正在使用，暂停刷课，用户停止使用将自动继续刷课' : '检测到用户正在使用，刷课已暂停，请确认用完后点「继续」'}</div>
+              ) : fullscreen && humanHint ? (
                 <div className="task__fullscreen-hint">请在内置浏览器窗口完成验证，处理完成后会自动缩小并继续</div>
               ) : null}
               {progress && progress.video ? (
@@ -765,6 +831,16 @@ function TaskView(props: TaskViewProps) {
         {humanHint ? (
           <div className="task__error" style={{ background: 'rgba(240,163,58,.12)', borderColor: 'rgba(240,163,58,.35)', color: '#ffd79a' }}>
             需要你处理：{humanHint.slice(0, 60)} —— 已打开浏览器窗口，处理完会自动继续
+          </div>
+        ) : null}
+        {state === 'paused' && yieldInfo?.pauseReason === 'remote-use' ? (
+          <div className="task__yield">
+            <div>{yieldInfo.autoResumeAt ? '检测到用户正在使用，暂停刷课，用户停止使用将自动继续刷课' : '检测到用户正在使用，刷课已暂停，请确认用完后点「继续」'}</div>
+            <div className="task__yield-sub">
+              {yieldInfo.autoResumeAt
+                ? '将在 ' + new Date(yieldInfo.autoResumeAt).toLocaleTimeString('zh-CN', { hour12: false }) + ' 自动尝试继续；也可以现在点「继续」'
+                : '自动尝试已停止，请点「继续」'}
+            </div>
           </div>
         ) : null}
         {error ? <div className="task__error">{error}</div> : null}
@@ -870,6 +946,61 @@ function SettingsView(props: {
   onCheckUpdate: () => void;
 }) {
   const { info, onExportLogs, loggedIn, onLogout, settings, onSetting, theme, onTheme, onResetTheme, onCheckUpdate } = props;
+  const [shortcut, setShortcut] = useState<{ busy: boolean; ok?: boolean; text: string }>({ busy: false, text: '' });
+  const createShortcut = async () => {
+    if (!bridge || !bridge.createDesktopShortcut) {
+      setShortcut({ busy: false, ok: false, text: '没有 Electron 桥接' });
+      return;
+    }
+    setShortcut({ busy: true, text: '正在创建…' });
+    try {
+      const r = await bridge.createDesktopShortcut();
+      if (r.ok) setShortcut({ busy: false, ok: true, text: r.replaced ? '已更新桌面快捷方式' : '已创建到桌面' });
+      else setShortcut({ busy: false, ok: false, text: r.error || '创建快捷方式失败' });
+    } catch (e) {
+      setShortcut({ busy: false, ok: false, text: (e as Error).message || '创建快捷方式失败' });
+    }
+  };
+  const [cacheState, setCacheState] = useState<{ busy: boolean; ok?: boolean; text: string }>({ busy: false, text: '' });
+  const clearCacheNow = async () => {
+    if (!bridge || !bridge.clearCachesNow) {
+      setCacheState({ busy: false, ok: false, text: '没有 Electron 桥接' });
+      return;
+    }
+    setCacheState({ busy: true, text: '正在清理缓存…' });
+    try {
+      const r = await bridge.clearCachesNow();
+      if (r.ok) {
+        const freed = r.freedBytes && r.freedBytes > 0 ? fmtBytes(r.freedBytes) : '0 B';
+        setCacheState({ busy: false, ok: true, text: '已清理 ' + freed + '；登录态、课表、设置和日志已保留' });
+      } else {
+        setCacheState({ busy: false, ok: false, text: r.error || '清理缓存失败' });
+      }
+    } catch (e) {
+      setCacheState({ busy: false, ok: false, text: (e as Error).message || '清理缓存失败' });
+    }
+  };
+  const [uninstallOpen, setUninstallOpen] = useState(false);
+  const [uninstallBusy, setUninstallBusy] = useState(false);
+  const [uninstallError, setUninstallError] = useState('');
+  const confirmUninstall = async () => {
+    if (!bridge || !bridge.uninstallApp) {
+      setUninstallError('没有 Electron 桥接');
+      return;
+    }
+    setUninstallBusy(true);
+    setUninstallError('');
+    try {
+      const r = await bridge.uninstallApp();
+      if (!r.ok) {
+        setUninstallBusy(false);
+        setUninstallError(r.error || '卸载启动失败');
+      }
+    } catch (e) {
+      setUninstallBusy(false);
+      setUninstallError((e as Error).message || '卸载启动失败');
+    }
+  };
   return (
     <>
       <header className="header"><div className="header__title">小肥鱼刷课 · 设置</div></header>
@@ -913,8 +1044,46 @@ function SettingsView(props: {
                   checked={settings.clearCacheOnStop}
                   onChange={(e) => onSetting({ clearCacheOnStop: e.target.checked })}
                 />
-                清理浏览器缓存（保留登录）
+                停止后立即清当前激活账号的 HTTP/视频缓存（保留登录）
               </label>
+              <span className="dim" style={{ marginLeft: 10 }}>更全面的定时/手动缓存清理见下方</span>
+            </span>
+          </div>
+          <div className="row">
+            <span className="row__k">自动清缓存</span>
+            <span className="row__v">
+              <select
+                className="select"
+                value={String(settings.cacheCleanDays ?? 7)}
+                onChange={(e) => onSetting({ cacheCleanDays: Number(e.target.value) })}
+              >
+                <option value="0">关闭</option>
+                <option value="3">每 3 天</option>
+                <option value="7">每 7 天</option>
+                <option value="14">每 14 天</option>
+                <option value="30">每 30 天</option>
+              </select>
+              <span className="dim" style={{ marginLeft: 10 }}>定时清理网页/视频缓存和代码缓存；登录态、课表、设置、日志与诊断信息都会保留</span>
+            </span>
+          </div>
+          <div className="row">
+            <span className="row__k">任务点跳过缓存</span>
+            <span className="row__v">
+              <span className="dim">
+                已刷完的视频/文档/PPT 如果因题目未做仍显示「任务点未完成」，会自动记录 7 天；下次扫描这些课时直接跳过该任务点。
+                只随 7 天到期失效，不会被「停止后清缓存」或浏览器缓存清理删除。
+              </span>
+            </span>
+          </div>
+          <div className="row">
+            <span className="row__k">缓存清理</span>
+            <span className="row__v">
+              <button className="btn" disabled={cacheState.busy} onClick={() => { void clearCacheNow(); }}>
+                {cacheState.busy ? '清理中…' : '立即清理'}
+              </button>
+              <span className="dim" style={{ marginLeft: 10, color: cacheState.ok === false ? '#ffb4b2' : undefined }}>
+                {cacheState.text || '只清理可重建的缓存，不删除账号、设置、日志或诊断导出'}
+              </span>
             </span>
           </div>
           <div className="row">
@@ -1008,6 +1177,17 @@ function SettingsView(props: {
             </span>
           </div>
           <div className="row">
+            <span className="row__k">桌面快捷方式</span>
+            <span className="row__v">
+              <button className="btn" disabled={shortcut.busy} onClick={() => { void createShortcut(); }}>
+                {shortcut.busy ? '正在创建…' : shortcut.ok ? '重新创建快捷方式' : '创建桌面快捷方式'}
+              </button>
+              <span className="dim" style={{ marginLeft: 10, color: shortcut.ok === false ? '#ffb4b2' : undefined }}>
+                {shortcut.text || '在桌面生成快捷方式；不会随下载自动创建'}
+              </span>
+            </span>
+          </div>
+          <div className="row">
             <span className="row__k">任务点间隔</span>
             <span className="row__v">
               <select
@@ -1026,8 +1206,27 @@ function SettingsView(props: {
           </div>
         </div>
 
-        <div className="panel">
+        <div className="panel" id="settings-chaoxing">
           <div className="panel__title">学习通</div>
+          <div className="row">
+            <span className="row__k">用户占用时自动续刷</span>
+            <span className="row__v row__v--stack">
+              <select
+                className="select"
+                value={settings.autoResumeAfterUse !== false ? 'auto' : 'manual'}
+                onChange={(e) => onSetting({ autoResumeAfterUse: e.target.value === 'auto' })}
+              >
+                <option value="auto">自动等待并重试续刷</option>
+                <option value="manual">只暂停，等我手动点继续</option>
+              </select>
+              <span className="dim" style={{ lineHeight: 1.7 }}>
+                检测到你在别处打开学习通任务点时，软件会立即暂停刷课。<br />
+                自动等待并重试续刷：约 15 分钟后自动尝试继续；仍被占用则 30、60 分钟后再试，最多 3 次。暂停时也可以随时手动点「继续」。<br />
+                只暂停，等我手动点继续：软件不会自动重新进入课程，等你确认用完后点「继续」。<br />
+                说明：仍建议刷课期间不要在别处打开课程章节页。修改后对下一次开始刷课生效。
+              </span>
+            </span>
+          </div>
           <div className="row">
             <span className="row__k">遇到人脸抓拍</span>
             <span className="row__v">
@@ -1078,7 +1277,7 @@ function SettingsView(props: {
                 />
               ) : null}
               <span className="dim" style={{ marginLeft: 10 }}>
-                这个值只是上限：任务点没被认可时，会先压到 2x、再不行压到 1x；0.75x / 1.5x 是更保守的手动保险档
+                开始刷课时的初始最高倍速；实际能不能用由服务端决定，不认可会先压到 2x、再不行 1x。若要刷限制实际播放时长的课程，建议直接选 1x / 1.5x / 2x 保险档。
               </span>
             </span>
           </div>
@@ -1164,12 +1363,45 @@ function SettingsView(props: {
           </div>
         </div>
 
+        <div className="panel">
+          <div className="panel__title">卸载</div>
+          <div className="row">
+            <span className="row__k">彻底卸载</span>
+            <span className="row__v">
+              <button className="btn btn--danger" onClick={() => { setUninstallError(''); setUninstallOpen(true); }}>卸载软件与数据</button>
+              <span className="dim" style={{ marginLeft: 10 }}>删除程序本体、用户数据目录和桌面快捷方式，适合完全不用时清理</span>
+            </span>
+          </div>
+        </div>
+
         <div className="panel panel--hint">
           <p>登录和刷课都使用软件自带的内置浏览器，不需要另外安装 Chrome。</p>
           <p>刷课时浏览器窗口贴在刷课台里；最小化或隐藏到托盘后，贴片会自动收起。</p>
           <p>换数据目录：设置 <code>CP_DATA_DIR</code>。</p>
         </div>
       </div>
+
+      {uninstallOpen ? (
+        <div className="modal">
+          <div className="modal__box">
+            <div className="modal__title">彻底卸载小肥鱼刷课？</div>
+            <div className="modal__body">
+              <p>将删除以下内容，且不可恢复：</p>
+              <p>· 程序本体：当前运行的小肥鱼刷课 exe</p>
+              <p>· 用户数据：账号、登录 Cookie、课表缓存、设置、主题、日志和诊断导出（{info?.dataDir || '%APPDATA%\\xiaofeiyu'}）</p>
+              <p>· 桌面快捷方式：小肥鱼刷课.lnk（若存在）</p>
+              <p>正在运行的刷课任务会停止；卸载完成后会弹窗提示并退出软件。</p>
+              {uninstallError ? <p style={{ color: '#ffb4b2' }}>卸载启动失败：{uninstallError}</p> : null}
+            </div>
+            <div className="modal__actions">
+              <button className="btn" disabled={uninstallBusy} onClick={() => setUninstallOpen(false)}>取消</button>
+              <button className="btn btn--danger" disabled={uninstallBusy} onClick={() => { void confirmUninstall(); }}>
+                {uninstallBusy ? '正在卸载…' : '彻底卸载'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </>
   );
 }
@@ -1234,7 +1466,7 @@ export default function App() {
   // 两个平台可以同时刷，所以任务状态全部按平台分桶
   const [runStateByP, setRunStateByP] = useState<Record<string, RunState>>({});
   const [runPlanByP, setRunPlanByP] = useState<Record<string, TaskPlanEvent | null>>({});
-  const [nodeStatesByP, setNodeStatesByP] = useState<Record<string, Record<string, { ok: boolean; reason?: string }>>>({});
+  const [nodeStatesByP, setNodeStatesByP] = useState<Record<string, Record<string, { ok: boolean; reason?: string; skipped?: boolean }>>>({});
   const [dismissedByP, setDismissedByP] = useState<Record<string, boolean>>({});
   const [runProgressByP, setRunProgressByP] = useState<Record<string, TaskProgressEvent | null>>({});
   const [runErrorByP, setRunErrorByP] = useState<Record<string, string | undefined>>({});
@@ -1261,7 +1493,11 @@ export default function App() {
   const [confirmStart, setConfirmStart] = useState(false);
   const [accountModal, setAccountModal] = useState(false);
   const [closeAsk, setCloseAsk] = useState(false);
-  const [doneModal, setDoneModal] = useState<{ allDone: boolean; remaining?: number } | null>(null);
+  const [doneModal, setDoneModal] = useState<{
+    allDone: boolean; remaining?: number; platform?: PlatformId;
+    manualSkipped?: TaskNodeRef[]; failedNodes?: TaskNodeRef[]; selfCheckFixed?: number; selfCheckError?: string; otherPendingCount?: number;
+  } | null>(null);
+  const [yieldByP, setYieldByP] = useState<Record<string, { pauseReason?: 'manual' | 'remote-use'; autoResumeAt?: number }>>({});
   const [updateModal, setUpdateModal] = useState<UpdateModalState | null>(null);
   const [updatePhase, setUpdatePhase] = useState<UpdatePhase>('idle');
   const [updatePercent, setUpdatePercent] = useState<number | null>(null);
@@ -1539,9 +1775,9 @@ export default function App() {
         return;
       }
       if (msg.event === 'task.node') {
-        const d = msg.data as { platform?: string; key: string; ok: boolean; reason?: string };
+        const d = msg.data as { platform?: string; key: string; ok: boolean; reason?: string; skipped?: boolean };
         const p = d.platform || 'chaoxing';
-        setNodeStatesByP(prev => ({ ...prev, [p]: { ...(prev[p] || {}), [d.key]: { ok: d.ok, reason: d.reason } } }));
+        setNodeStatesByP(prev => ({ ...prev, [p]: { ...(prev[p] || {}), [d.key]: { ok: d.ok, reason: d.reason, skipped: d.skipped } } }));
         return;
       }
       if (msg.event === 'task.progress') {
@@ -1559,15 +1795,28 @@ export default function App() {
         return;
       }
       if (msg.event === 'task.state') {
-        const d = msg.data as { state: RunState; error?: string; platform?: PlatformId; allDone?: boolean; remaining?: number };
+        const d = msg.data as {
+          state: RunState; error?: string; platform?: PlatformId; allDone?: boolean; remaining?: number;
+          pauseReason?: 'manual' | 'remote-use'; autoResumeAt?: number;
+          manualSkipped?: TaskNodeRef[]; failedNodes?: TaskNodeRef[]; selfCheckFixed?: number; selfCheckError?: string; otherPendingCount?: number;
+        };
         const p = d.platform || 'chaoxing';
         setRunStateByP(prev => ({ ...prev, [p]: d.state }));
+        setYieldByP(prev => {
+          if (d.state !== 'paused') { if (!prev[p]) return prev; const next = { ...prev }; delete next[p]; return next; }
+          return { ...prev, [p]: { pauseReason: d.pauseReason, autoResumeAt: d.autoResumeAt } };
+        });
         if (d.state === 'running') {
           setDismissedByP(prev => ({ ...prev, [p]: false }));
         }
         setRunErrorByP(prev => ({ ...prev, [p]: d.error }));
         if (d.state === 'done') {
-          if (typeof d.allDone === 'boolean') setDoneModal({ allDone: d.allDone, remaining: d.remaining });
+          if (typeof d.allDone === 'boolean') {
+            setDoneModal({
+              allDone: d.allDone, remaining: d.remaining, platform: p,
+              manualSkipped: d.manualSkipped || [], failedNodes: d.failedNodes || [], selfCheckFixed: d.selfCheckFixed || 0, selfCheckError: d.selfCheckError, otherPendingCount: d.otherPendingCount || 0,
+            });
+          }
           else setToast({ kind: 'info', text: (p === 'yuketang' ? '雨课堂' : '学习通') + ' 刷课完成' });
         }
         if (d.state === 'failed' && d.error) setToast({ kind: 'error', text: d.error });
@@ -1619,7 +1868,7 @@ export default function App() {
 
   const login = useCallback(async (platform: PlatformId) => {
     setBusyFor(platform, 'login');
-    setToast({ kind: 'info', text: '浏览器窗口已打开，请在里面完成登录' });
+    setToast({ kind: 'info', text: '正在打开登录窗口，请稍候…' });
     try {
       await call('session.login', { platform });
       await reloadStates();
@@ -1627,11 +1876,17 @@ export default function App() {
       await reloadStates();
       setToast({ kind: 'info', text: '已登录，可以开始刷课' });
     } catch (e) {
-      setToast({ kind: 'error', text: (e as Error).message });
+      const err = e as Error & { code?: string };
+      if (err.code === 'LOGIN_CANCELLED') setToast({ kind: 'info', text: '已取消登录' });
+      else setToast({ kind: 'error', text: err.message });
     } finally {
       setBusyFor(platform, null);
     }
   }, [refresh, reloadStates, setBusyFor]);
+
+  const cancelLogin = useCallback(async (platform: PlatformId) => {
+    try { await call('session.cancelLogin', { platform }); } catch { /* 登录已经结束时忽略 */ }
+  }, []);
 
   const toggle = useCallback((platform: PlatformId, id: string) => {
     setSelected(prev => {
@@ -1641,9 +1896,14 @@ export default function App() {
     });
   }, []);
 
-  const toggleAll = useCallback((platform: PlatformId, on: boolean) => {
+  const toggleAll = useCallback((platform: PlatformId, on: boolean, ids?: string[]) => {
     const cat = catalogs[platform];
-    setSelected(prev => ({ ...prev, [platform]: on && cat ? new Set(cat.courses.map(c => c.id)) : new Set<string>() }));
+    const target = ids || (cat ? cat.courses.map(c => c.id) : []);
+    setSelected(prev => {
+      const cur = new Set(prev[platform] || []);
+      for (const id of target) { if (on) cur.add(id); else cur.delete(id); }
+      return { ...prev, [platform]: cur };
+    });
   }, [catalogs]);
 
   const activePlatform: PlatformId | null = (page === 'chaoxing' || page === 'yuketang') ? page : null;
@@ -1753,6 +2013,7 @@ export default function App() {
           faceCapture: settings.faceCapture,
           rateMode: settings.rateMode,
           nodeGapSec: settings.nodeGapSec,
+          autoResumeAfterUse: settings.autoResumeAfterUse,
         },
       });
       setToast({ kind: 'info', text: '已开始，浏览器在后台无窗口运行' });
@@ -1763,7 +2024,7 @@ export default function App() {
     } finally {
       setRunBusyByP(prev => ({ ...prev, [pid]: false }));
     }
-  }, [activePlatform, activeSelected, settings.faceCapture, settings.rateMode, settings.nodeGapSec]);
+  }, [activePlatform, activeSelected, settings.faceCapture, settings.rateMode, settings.nodeGapSec, settings.autoResumeAfterUse]);
 
   const pauseRun = useCallback(async (platform: PlatformId) => {
     try { await call('task.pause', { platform }); } catch (e) { setToast({ kind: 'error', text: (e as Error).message }); }
@@ -1782,6 +2043,29 @@ export default function App() {
       }
     } catch (e) { setToast({ kind: 'error', text: (e as Error).message }); }
   }, [settings.clearCacheOnStop]);
+
+  const jumpRun = useCallback(async (platform: PlatformId, courseId: string, key: string) => {
+    setRunBusyByP(prev => ({ ...prev, [platform]: true }));
+    try {
+      await call('task.jump', { platform, courseId, key });
+    } catch (e) {
+      setToast({ kind: 'error', text: (e as Error).message });
+    } finally {
+      setRunBusyByP(prev => ({ ...prev, [platform]: false }));
+    }
+  }, []);
+
+  const retrySkipped = useCallback(async (platform: PlatformId) => {
+    setRunBusyByP(prev => ({ ...prev, [platform]: true }));
+    try {
+      await call('task.retrySkipped', { platform });
+      setDoneModal(null);
+    } catch (e) {
+      setToast({ kind: 'error', text: (e as Error).message });
+    } finally {
+      setRunBusyByP(prev => ({ ...prev, [platform]: false }));
+    }
+  }, []);
 
   const progressOf = useCallback((platform: PlatformId): ScanProgress | null => {
     const ids = selectedIdsOf(platform);
@@ -1813,6 +2097,8 @@ export default function App() {
     onPause: () => void pauseRun(activePlatform),
     onResume: () => void resumeRun(activePlatform),
     onStop: () => void stopRun(activePlatform),
+    autoResumeAfterUse: settings.autoResumeAfterUse !== false,
+    onAutoResumeAfterUseChange: (v) => void updateSetting({ autoResumeAfterUse: v }),
   } : null;
 
   const acceptDisclaimer = useCallback(() => {
@@ -1850,14 +2136,16 @@ export default function App() {
     const accountId = 'acc' + (existing + 1) + '_' + Date.now().toString(36).slice(-4);
     setAccountModal(false);
     setBusyFor(platform, 'login');
-    setToast({ kind: 'info', text: '浏览器窗口已打开，请登录新账号' });
+    setToast({ kind: 'info', text: '正在打开登录窗口，请稍候…' });
     try {
       await call('session.login', { platform, account: accountId });
       await reloadStates();
       await refresh(platform);
       setToast({ kind: 'info', text: '新账号已保存' });
     } catch (e) {
-      setToast({ kind: 'error', text: (e as Error).message });
+      const err = e as Error & { code?: string };
+      if (err.code === 'LOGIN_CANCELLED') setToast({ kind: 'info', text: '已取消登录' });
+      else setToast({ kind: 'error', text: err.message });
     } finally {
       setBusyFor(platform, null);
     }
@@ -1952,12 +2240,21 @@ export default function App() {
             登录、拉课表、刷课全在本机完成，不经过任何服务器，也不上传账号信息。</p>
 
           <p><b>能做什么</b><br />
-            · 学习通：真实播放，无限制课程最高 <b>16x</b>；受限课程自动压到 2x、再不行 1x<br />
+            · 学习通：真实播放，无限制课程最高 <b>16x</b>；新装默认 2x，可选 1x / 1.5x / 2x 保险档（受限课程自动压到 2x、再不行 1x）<br />
             · 开始刷课前按所选倍速估算时长；刷课台的预计剩余会实时倒计时，多门课显示合计<br />
+            · 设置里可以手动创建桌面快捷方式，直接指向当前便携版 exe（不随下载自动创建）<br />
+            · 登录窗口可随时关闭并取消登录；关闭主窗口前会先收起登录窗口，不再挡住退出选择框<br />
+            · 登录成功按当前账号分区的 Cookie / 雨课堂接口回执检测；登录页加载失败会重试并提示网络错误<br />
+            · CDP 端口自动选空闲端口；首次宿主页就绪最多等 30 秒，降低刚启动时登录失败的概率<br />
+            · 选课列表可按课程名、教师或课程号搜索；16x / 8x 播放卡住时先暂停缓冲、轻推位置唤醒，再不行才降速重试<br />
+            · 浏览器缓存默认每 7 天自动清理，也可在设置里立即清理；只清可重建缓存，保留登录态、课表、设置、日志和诊断导出；设置里还能一键卸载软件与本地数据<br />
+            · 刷课台左侧知识点列表可点击跳转，多门课分组显示课程名；用户手动跳过的节点不自动补刷，结束时在弹窗里提醒并可选补刷<br />
+            · 视频/文档/PPT 已刷完但只剩题目未做的知识点会缓存 7 天，下次扫描这些课时直接跳过；记录在 runtime，不会被「停止后清缓存」或浏览器缓存清理删除<br />
+            · 检测到其他设备正在使用学习通时立即暂停（不降速、不判失败）；设置 → 学习通和课程页底部的同款下拉都可切换自动等待重试（15/30/60 分钟退避，最多 3 次）或只暂停等手动继续<br />
             · 每个视频播完都会回查服务端（isPassed + playTime），没认可就整门课降速重刷；播放途中也会定时复核，累计观看时长已经达标时直接切到下一个任务点<br />
             · 雨课堂：伪造心跳上报，不用真的看完，一个视频十几秒<br />
             · 双平台可以同时刷，互不影响；每门课独立计算降速<br />
-            · 一轮跑完会自动<b>收尾自检</b>：把漏掉的视频任务点补刷一遍，然后弹窗告诉你结果<br />
+            · 一轮跑完会自动<b>全量收尾自检</b>：只对未通过的视频节点补刷最多两轮，仍失败的逐条列出；纯作业/题目只提示数量、不算视频失败也不补刷；手动跳过的节点单独提醒可选补刷<br />
             · 遇到验证码 / 网络异常会自动进入刷课台全屏或弹出可见验证窗口，处理完继续<br />
             · <b>内置浏览器</b>：不用另外装 Chrome，登录态按账号独立保存；平台会话未过期时，退出后再次打开仍然保留<br />
             · 刷课台里直接看实时浏览器画面，不再靠定时截图<br />
@@ -1972,11 +2269,12 @@ export default function App() {
             4. 随时暂停 / 继续 / 终止；全部完成后弹「刷完了」</p>
 
           <p><b>首次启动默认</b><br />
-            免责声明、开刷前提醒和启动时检查更新默认开启；已经保存的个人设置会保留原选择。</p>
+            免责声明、开刷前提醒和启动时检查更新默认开启，学习通默认倍速 2x；已经保存的个人设置会保留原选择。</p>
 
           <p><b>刷课期间的注意事项</b><br />
             · 别在其它浏览器或手机上打开<b>同一门课的章节页</b> —— 学习通的章节凭证是按"账号+章节"发的，
             另一个页面进来后这边上报可能失效，表现就是视频播完进度不涨。看课表、成绩不受影响。<br />
+            · 确实需要在别处使用学习通时，软件会暂停并可设置自动续刷；但仍建议不要同时占用，避免反复中断。不要开着 VPN 使用，否则视频无法加载或播放中断。<br />
             · 刷课使用软件内置的浏览器视图，不要另开同平台页面去操作它；要停就点界面上的「终止」。</p>
 
           <p><b>暂时不做的</b><br />
@@ -2058,6 +2356,7 @@ export default function App() {
           plan={runPlanByP[p.id] || null}
           nodeStates={nodeStatesByP[p.id] || {}}
           humanHint={humanByP[p.id] || null}
+          yieldInfo={yieldByP[p.id] || null}
           showVideo={!!settings.videoPane}
           onToggleVideo={() => void updateSetting({ videoPane: !settings.videoPane })}
           fullscreen={taskFullscreenForActive}
@@ -2069,6 +2368,7 @@ export default function App() {
           onPause={() => void pauseRun(p.id)}
           onResume={() => void resumeRun(p.id)}
           onStop={() => void stopRun(p.id)}
+          onJump={(courseId, key) => void jumpRun(p.id, courseId, key)}
           onBack={() => closeTaskView(p.id)}
         />
       );
@@ -2082,16 +2382,17 @@ export default function App() {
         selected={selected[p.id] || new Set<string>()}
         busy={busyByP[p.id] || null}
         onToggle={(id) => toggle(p.id, id)}
-        onToggleAll={(on) => toggleAll(p.id, on)}
+        onToggleAll={(on, ids) => toggleAll(p.id, on, ids)}
         onRefresh={() => void refresh(p.id)}
         onLogin={() => void login(p.id)}
+        onCancelLogin={() => void cancelLogin(p.id)}
         onOpenAccounts={() => setAccountModal(true)}
         run={runProps}
         scan={scan}
         onSyncAll={() => { void call('catalog.syncProgress', { platform: p.id, limit: 200 }).catch(() => { }); }}
       />
     );
-  }, [page, info, states, catalogs, selected, busyByP, refresh, login, toggle, toggleAll, runProps, scan, exportLogs, logout, settings, updateSetting, themeInfo, runStateByP, dismissedByP, runProgressByP, runPlanByP, nodeStatesByP, runErrorByP, runLogsByP, runBusyByP, taskFullscreenForActive, toggleTaskFullscreen, closeTaskView]);
+  }, [page, info, states, catalogs, selected, busyByP, refresh, login, cancelLogin, toggle, toggleAll, runProps, scan, exportLogs, logout, settings, updateSetting, themeInfo, runStateByP, dismissedByP, runProgressByP, runPlanByP, nodeStatesByP, runErrorByP, runLogsByP, runBusyByP, taskFullscreenForActive, toggleTaskFullscreen, closeTaskView, jumpRun, yieldByP, retrySkipped]);
 
   if (!disclaimerOk) {
     return (
@@ -2218,22 +2519,75 @@ export default function App() {
         </div>
       ) : null}
 
-      {doneModal ? (
-        <div className="modal">
-          <div className="modal__box">
-            <div className="modal__title">{doneModal.allDone ? '刷完了' : '刷完了，但还有没完成的'}</div>
-            <div className="modal__body">
-              {doneModal.allDone
-                ? <p>本次选中的课程已经全部处理完，自检也确认过：视频任务点都已完成。</p>
-                : <p>还有 {doneModal.remaining} 个视频知识点没刷到，可能是被限制或需要人工处理。可以再点一次「开始刷课」重试。</p>}
-              <p className="dim">作业/题目类任务点不会自动处理。</p>
-            </div>
-            <div className="modal__actions">
-              <button className="btn btn--primary" onClick={() => setDoneModal(null)}>知道了</button>
+      {doneModal ? (() => {
+        const dmPlatform = doneModal.platform || 'chaoxing';
+        const manual = doneModal.manualSkipped || [];
+        const failed = doneModal.failedNodes || [];
+        const title = doneModal.selfCheckError
+          ? '刷课结束，但收尾自检没有跑完'
+          : failed.length
+          ? '刷完了，但还有没完成的'
+          : manual.length ? '刷完了，有手动跳过的知识点' : '刷完了';
+        return (
+          <div className="modal">
+            <div className="modal__box modal__box--wide">
+              <div className="modal__title">{title}</div>
+              <div className="modal__body">
+                {(doneModal.selfCheckFixed || 0) > 0 ? (
+                  <p>收尾自检补刷成功 {doneModal.selfCheckFixed} 个视频知识点。</p>
+                ) : null}
+                {doneModal.selfCheckError ? (
+                  <p>收尾自检中断：{doneModal.selfCheckError}。建议再点一次「开始刷课」检查未完成任务点。</p>
+                ) : null}
+                {(doneModal.otherPendingCount || 0) > 0 ? (
+                  <p>另有 {doneModal.otherPendingCount} 个作业/题目类任务点未做：软件不会自动处理，也不计入视频失败。</p>
+                ) : null}
+                {failed.length ? (
+                  <>
+                    <p>自动补刷（最多两轮）后仍有 {failed.length} 个视频知识点未通过：</p>
+                    <ul className="done-list">
+                      {failed.slice(0, 80).map((x, i) => (
+                        <li key={'f' + i}>{x.courseName ? x.courseName + ' · ' : ''}{x.title}</li>
+                      ))}
+                    </ul>
+                    {failed.length > 80 ? <p className="dim">另有 {failed.length - 80} 个，未全部列出。</p> : null}
+                  </>
+                ) : (
+                  <p>{manual.length
+                    ? '自动处理的视频任务点都已通过；下面这些是你手动跳过的，软件不会自动补刷。'
+                    : '本次选中的课程已经全部处理完，自检也确认过：视频任务点都已完成。'}</p>
+                )}
+                {manual.length ? (
+                  <>
+                    <p>手动跳过 {manual.length} 个（未刷）：</p>
+                    <ul className="done-list">
+                      {manual.slice(0, 80).map((x, i) => (
+                        <li key={'m' + i}>{x.courseName ? x.courseName + ' · ' : ''}{x.title}</li>
+                      ))}
+                    </ul>
+                    {manual.length > 80 ? <p className="dim">另有 {manual.length - 80} 个，未全部列出。</p> : null}
+                    <p className="dim">可以点下方「补刷跳过的 {manual.length} 个」让软件补上，或直接点「确认完成」结束本次刷课。</p>
+                  </>
+                ) : null}
+                {doneModal.allDone === false && !failed.length && !doneModal.selfCheckError ? <p>还有 {doneModal.remaining} 个视频知识点未完成。</p> : null}
+                <p className="dim">失败列表只统计视频任务点；作业/题目类任务点不会自动处理，也不计入失败。</p>
+              </div>
+              <div className="modal__actions">
+                {manual.length ? (
+                  <button className="btn" disabled={!!runBusyByP[dmPlatform]} onClick={() => setDoneModal(null)}>确认完成</button>
+                ) : null}
+                {manual.length ? (
+                  <button className="btn btn--primary" disabled={!!runBusyByP[dmPlatform]} onClick={() => void retrySkipped(dmPlatform)}>
+                    补刷跳过的 {manual.length} 个
+                  </button>
+                ) : (
+                  <button className="btn btn--primary" onClick={() => setDoneModal(null)}>知道了</button>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      ) : null}
+        );
+      })() : null}
 
       {closeAsk ? (
         <div className="modal">
@@ -2330,8 +2684,14 @@ export default function App() {
                   <p>刷课期间，<b>请不要在其它浏览器或手机上打开同一门课的章节页</b>。</p>
                   <p>学习通的章节页是按「账号 + 章节」发凭证的，另一个页面进去后，这边上报可能失效，表现就是视频播完但进度不涨。</p>
                   <p>看课表、成绩、消息不受影响。</p>
+                  <p>
+                    如果确实需要在别处使用学习通，软件检测到后会暂停刷课，不降速、不判失败。
+                    设置 → 学习通里的「用户占用时自动续刷」可以切换：开启时等待并自动重试，关闭时只暂停、等你回来点继续。
+                    仍建议刷课期间不要在别处打开课程章节页，避免反复中断。
+                  </p>
                 </>
               )}
+              <p><b>不要开着 VPN 使用</b>，否则视频无法加载或播放中断。</p>
             </div>
             <label className="modal__check">
               <input type="checkbox" onChange={(e) => { if (e.target.checked) void updateSetting({ conflictWarning: false }); }} />

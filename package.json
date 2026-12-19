@@ -1,7 +1,7 @@
 {
   "name": "xiaofeiyu",
   "private": true,
-  "version": "1.0.8",
+  "version": "1.0.18",
   "description": "小肥鱼刷课 — 本地运行的学习通 / 雨课堂进度工具，内置浏览器免安装",
   "license": "MIT",
   "author": "XiaoFeiYu",
@@ -22,7 +22,7 @@
     "build:core": "pnpm -F @cp/shared build && pnpm -F @cp/core build",
     "dev": "pnpm run build:core && pnpm -F @cp/desktop dev",
     "typecheck": "pnpm -r run typecheck",
-    "test": "pnpm run build:core && node --test packages/core/test/concurrency.test.mjs packages/core/test/platform-ops.test.mjs packages/core/test/chaoxing-logic.test.mjs packages/core/test/estimate.test.mjs packages/desktop/test/update-helpers.test.cjs",
+    "test": "pnpm run build:core && node --test packages/core/test/concurrency.test.mjs packages/core/test/platform-ops.test.mjs packages/core/test/chaoxing-logic.test.mjs packages/core/test/estimate.test.mjs packages/core/test/login-logic.test.mjs packages/core/test/course-search.test.mjs packages/core/test/jump-plan.test.mjs packages/core/test/task-skip-cache.test.mjs packages/desktop/test/update-helpers.test.cjs packages/desktop/test/uninstall-helper.test.cjs",
     "cli": "node packages/core/dist/cli.js",
     "scrub": "node scripts/scrub.mjs",
     "stage:app": "node scripts/build-app.mjs",

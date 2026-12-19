@@ -3,7 +3,7 @@
  * Electron 主进程只做三件事：开窗、管 core 子进程、转发 IPC。
  * 任何平台逻辑都不许写在这里 —— 出问题时要能脱离 Electron 用 CLI 复现。
  */
-const { app, BrowserWindow, BaseWindow, WebContentsView, ipcMain, shell, Notification, dialog, Tray, Menu, nativeImage, clipboard, powerSaveBlocker, net, session } = require('electron');
+const { app, BrowserWindow, BaseWindow, WebContentsView, ipcMain, shell, Notification, dialog, Tray, Menu, nativeImage, clipboard, powerSaveBlocker, net, session, screen } = require('electron');
 const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
@@ -11,6 +11,7 @@ const crypto = require('node:crypto');
 const { spawn, execFileSync } = require('node:child_process');
 const readline = require('node:readline');
 const { registerUpdateHandlers } = require('./update-main.cjs');
+const { launchUninstallHelper } = require('./uninstall-main.cjs');
 
 const DEV_URL = process.env.CP_DEV_URL || '';
 const isDev = !!DEV_URL;
@@ -31,9 +32,14 @@ app.setPath('userData', DATA_DIR);
 // Windows 上不设这个，Notification 不会显示
 app.setAppUserModelId('com.xiaofeiyu.shuake');
 
-// 一个 CDP 端口两用：既给自动化测试接管界面，也给 core 接管内置浏览器
-const CDP_PORT = Number(process.env.CP_REMOTE_DEBUG || process.env.CP_CDP_PORT || 9333);
-app.commandLine.appendSwitch('remote-debugging-port', String(CDP_PORT));
+// 一个 CDP 端口两用：既给自动化测试接管界面，也给 core 接管内置浏览器。
+// 线上默认让 Chromium 自选空闲端口（写 userData/DevToolsActivePort），避免 9333 被其它软件占用；
+// 自动化测试仍可用 CP_REMOTE_DEBUG=9333 固定端口。
+const CDP_PORT_ENV = Number(process.env.CP_REMOTE_DEBUG || process.env.CP_CDP_PORT || 0);
+let CDP_PORT = CDP_PORT_ENV > 0 ? CDP_PORT_ENV : 0;
+const CDP_PORT_FILE = path.join(DATA_DIR, 'DevToolsActivePort');
+if (!(CDP_PORT_ENV > 0)) { try { fs.unlinkSync(CDP_PORT_FILE); } catch { /* 首次启动没有这个文件 */ } }
+app.commandLine.appendSwitch('remote-debugging-port', CDP_PORT > 0 ? String(CDP_PORT) : '0');
 
 let win = null;
 let core = null;
@@ -50,15 +56,18 @@ const DEFAULT_SETTINGS = {
   logoAnimated: true,     // 侧边栏动图
   notifyOnDone: true,
   clearCacheOnStop: true,
+  autoResumeAfterUse: true, // 检测到用户正在使用时自动等待重试；false = 只暂停，等用户点继续
   sidebarCollapsed: false,
   faceCapture: 'skip',
-  rateMode: 'auto',
+  rateMode: 2,       // 新装默认 2x（可在设置/课程页修改）
   nodeGapSec: 3,
   preventSleep: true,
   autoUpdate: true,
   conflictWarning: true,
   showDisclaimer: true,
   videoPane: true,
+  cacheCleanDays: 7,     // 自动清理缓存间隔（天）；0 = 关闭
+  lastCacheCleanAt: 0,   // 上次清理缓存的时间戳（毫秒）
 };
 let settings = { ...DEFAULT_SETTINGS };
 
@@ -90,7 +99,137 @@ function mlog(msg) {
   } catch { /* ignore */ }
 }
 
+/* ---------------- 缓存清理 ---------------- */
+
+// 只清浏览器缓存类目录；logs、runtime、catalog、cookies、settings、theme 都不在清理范围。
+const PARTITIONS_DIR = path.join(DATA_DIR, 'Partitions');
+const ROOT_CACHE_DIRS = ['Cache', 'Code Cache'];
+const TASK_SKIP_CACHE_FILE = path.join(DATA_DIR, 'runtime', 'task-skip-cache.json');
+const TASK_SKIP_CACHE_TTL_MS = 7 * 24 * 3600 * 1000;
+const activeTaskStates = new Map();
+let cacheCleanRunning = false;
+
+function dirBytesSync(dir) {
+  let total = 0;
+  try {
+    const stack = [dir];
+    while (stack.length) {
+      const cur = stack.pop();
+      let entries = [];
+      try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+      for (const e of entries) {
+        const p = path.join(cur, e.name);
+        if (e.isDirectory()) stack.push(p);
+        else if (e.isFile()) { try { total += fs.statSync(p).size; } catch { /* ignore */ } }
+      }
+    }
+  } catch { /* ignore */ }
+  return total;
+}
+
+function cacheSizeBytes() {
+  let total = dirBytesSync(PARTITIONS_DIR);
+  for (const name of ROOT_CACHE_DIRS) total += dirBytesSync(path.join(DATA_DIR, name));
+  return total;
+}
+
+function cacheBusyReason() {
+  for (const [, st] of activeTaskStates) {
+    if (st === 'running' || st === 'paused' || st === 'stopping') return '刷课任务进行中，稍后再清理缓存';
+  }
+  for (const [, entry] of hosts) {
+    if (entry && (entry.mode === 'login' || entry.loginWin)) return '登录窗口打开中，稍后再清理缓存';
+  }
+  return null;
+}
+
+/** 只清理“任务点跳过缓存”里超过 7 天的过期项；仍有效的记录和运行时文件都不删除。 */
+function pruneTaskSkipCache(now = Date.now()) {
+  try {
+    if (!fs.existsSync(TASK_SKIP_CACHE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(TASK_SKIP_CACHE_FILE, 'utf8'));
+    const entries = Array.isArray(raw.entries) ? raw.entries : [];
+    const kept = entries.filter(e => e && typeof e.key === 'string' && now - Number(e.savedAt || 0) < TASK_SKIP_CACHE_TTL_MS);
+    if (kept.length === entries.length) return;
+    const text = JSON.stringify({ version: 1, entries: kept }, null, 2);
+    const tmp = TASK_SKIP_CACHE_FILE + '.prune.tmp';
+    fs.mkdirSync(path.dirname(TASK_SKIP_CACHE_FILE), { recursive: true });
+    fs.writeFileSync(tmp, text, 'utf8');
+    fs.renameSync(tmp, TASK_SKIP_CACHE_FILE);
+  } catch { /* 缓存记录损坏时忽略，刷课时会自行重建 */ }
+}
+
+async function clearBrowserCaches() {
+  const beforeBytes = cacheSizeBytes();
+  const keys = new Set([...hosts.keys(), ...cookieWatchKeys]);
+  try {
+    for (const ent of fs.readdirSync(PARTITIONS_DIR, { withFileTypes: true })) {
+      if (ent.isDirectory()) keys.add(ent.name);
+    }
+  } catch { /* 还没有分区目录 */ }
+  const sessions = [session.defaultSession];
+  for (const key of keys) {
+    if (!key || /[\\/]/.test(key)) continue;
+    try { sessions.push(session.fromPartition('persist:' + key)); } catch { /* ignore */ }
+  }
+  for (const ses of sessions) {
+    // clearCache 清 HTTP/视频缓存；clearCodeCaches 清 V8 Code Cache；shadercache/cachestorage 与字典缓存都可重建
+    try { await ses.clearCache(); } catch { /* ignore */ }
+    try { await ses.clearCodeCaches({}); } catch { /* ignore */ }
+    try { await ses.clearStorageData({ storages: ['shadercache', 'cachestorage'] }); } catch { /* ignore */ }
+    try { await ses.clearSharedDictionaryCache(); } catch { /* ignore */ }
+    try { await ses.clearHostResolverCache(); } catch { /* ignore */ }
+  }
+  const afterBytes = cacheSizeBytes();
+  return { ok: true, freedBytes: Math.max(0, beforeBytes - afterBytes), beforeBytes, afterBytes };
+}
+
+async function runCacheClean(reason) {
+  if (cacheCleanRunning) return { ok: false, busy: true, error: '缓存正在清理中' };
+  const busy = cacheBusyReason();
+  if (busy) return { ok: false, busy: true, error: busy };
+  cacheCleanRunning = true;
+  try {
+    const r = await clearBrowserCaches();
+    pruneTaskSkipCache();
+    settings.lastCacheCleanAt = Date.now();
+    saveSettings();
+    mlog('cache clean (' + reason + ') freedBytes=' + r.freedBytes + ' before=' + r.beforeBytes + ' after=' + r.afterBytes);
+    return r;
+  } catch (e) {
+    mlog('cache clean failed (' + reason + '): ' + e);
+    return { ok: false, error: String((e && e.message) || e) };
+  } finally {
+    cacheCleanRunning = false;
+  }
+}
+
+async function maybeAutoCleanCaches() {
+  const days = Number(settings.cacheCleanDays) || 0;
+  if (days <= 0 || cacheCleanRunning) return;
+  const last = Number(settings.lastCacheCleanAt) || 0;
+  if (last > 0 && Date.now() - last < days * 24 * 3600 * 1000) return;
+  if (cacheBusyReason()) return;
+  await runCacheClean('auto');
+}
+
 /* ---------------- core 子进程 ---------------- */
+
+/** Chromium 使用临时端口时，等它把实际端口写入 userData/DevToolsActivePort 后再启动 core。 */
+async function resolveActiveCdpPort() {
+  if (CDP_PORT_ENV > 0) return CDP_PORT_ENV;
+  const end = Date.now() + 15000;
+  while (Date.now() < end) {
+    try {
+      const first = fs.readFileSync(CDP_PORT_FILE, 'utf8').trim().split(/\r?\n/)[0];
+      const port = Number(first);
+      if (Number.isInteger(port) && port > 0) return port;
+    } catch { /* Chromium 还没写完 */ }
+    await new Promise(r => setTimeout(r, 100));
+  }
+  mlog('cdp port file not ready: ' + CDP_PORT_FILE);
+  return 0;
+}
 
 function coreEntry() {
   // 两种布局都要能跑：
@@ -174,6 +313,7 @@ function startCore() {
     if (msg.type === 'event') {
       if (msg.event === 'task.state') {
         const st = msg.data && msg.data.state;
+        if (msg.data && msg.data.platform) activeTaskStates.set(msg.data.platform, st);
         updateSleepBlocker(st === 'running' || st === 'paused' || st === 'stopping');
         if (st === 'done' && settings.notifyOnDone !== false) {
           try {
@@ -310,6 +450,8 @@ function createWindow() {
     }
     if (action === 'tray') {
       e.preventDefault();
+      loginUiSuppressed = true;
+      cancelAndHideLogins();
       ensureTray();
       win.hide();
       return;
@@ -380,6 +522,9 @@ let closeAskTimer = null;
 /** 让渲染进程弹自己的对话框，15 秒没回应按退出处理，避免卡死关不掉 */
 function askCloseViaRenderer() {
   if (!win || win.isDestroyed()) { hardQuit('no window for close ask'); return; }
+  // 在途登录请求可能稍后才发 ensure/visible；先抑制登录窗，避免它盖住关闭确认框。
+  loginUiSuppressed = true;
+  cancelAndHideLogins();
   // 关闭确认框属于渲染层 DOM；先把内嵌视图藏起来，避免视频片盖住弹窗。
   setHostsSuppressedForModal(true);
   try { win.webContents.send('cp:closeAsk', {}); } catch { /* ignore */ }
@@ -390,6 +535,7 @@ function askCloseViaRenderer() {
 ipcMain.handle('cp:closeAnswer', (_e, choice) => {
   if (closeAskTimer) { clearTimeout(closeAskTimer); closeAskTimer = null; }
   mlog('close answer: ' + choice);
+  if (choice === 'cancel') loginUiSuppressed = false;
   if (choice === 'quit') { hardQuit('renderer=quit'); return true; }
   if (choice === 'tray') { ensureTray(); if (win && !win.isDestroyed()) win.hide(); return true; }
   return false;
@@ -492,6 +638,7 @@ ipcMain.on('cp:setHostsSuppressed', (_e, suppressed) => setHostsSuppressedForMod
 const hosts = new Map(); // key -> { view, loginWin, mode: 'hidden'|'login'|'embed', attached: 'main'|'login'|null }
 let uiActivePlatform = null;
 let hostsSuppressedForModal = false;
+let loginUiSuppressed = false; // 关闭确认框/托盘隐藏期间，禁止在途登录请求重新弹出登录窗
 const cookieWatchKeys = new Set();
 const cookieSaveTimers = new Map();
 const COOKIE_SESSION_EXTEND_SEC = 30 * 24 * 60 * 60;
@@ -644,7 +791,7 @@ function attachHostToMain(entry, visible, bringToFront) {
   return true;
 }
 
-function createHostEntry(key) {
+function createHostEntry(key, platform, account) {
   const view = new WebContentsView({
     webPreferences: {
       partition: 'persist:' + key,
@@ -669,7 +816,7 @@ function createHostEntry(key) {
       return { action: 'deny' };
     });
   } catch { /* ignore */ }
-  const entry = { view, loginWin: null, mode: 'hidden', attached: null };
+  const entry = { view, loginWin: null, mode: 'hidden', attached: null, platform, account };
   try {
     view.webContents.on('did-navigate', () => {
       if (entry.mode === 'embed') applyHostZoom(entry, embedZoomFor(entry));
@@ -681,31 +828,81 @@ function createHostEntry(key) {
   return entry;
 }
 
+/** 通知 core 取消这个账号的登录等待；用户手动关掉登录窗时走这里。 */
+function cancelLoginForEntry(entry) {
+  try { void callCore('session.cancelLogin', { platform: entry.platform, account: entry.account }).catch(() => { /* core 已退出 */ }); } catch { /* ignore */ }
+}
+
+/** 按当前显示器工作区选一个完整的登录窗内容尺寸，避免小屏幕下窗口超出屏幕。 */
+function loginContentSize() {
+  try {
+    const wa = screen.getPrimaryDisplay().workArea;
+    return {
+      width: Math.min(1000, Math.max(720, wa.width - 40)),
+      height: Math.min(720, Math.max(520, wa.height - 64)),
+    };
+  } catch { return { width: 1000, height: 720 }; }
+}
+
+/** 登录窗在工作区居中并夹紧，保证标题栏关闭按钮一定在屏幕内。 */
+function centerLoginWindow(lw) {
+  try {
+    const wa = screen.getDisplayMatching(win && !win.isDestroyed() ? win.getBounds() : lw.getBounds()).workArea;
+    const b = lw.getBounds();
+    const x = Math.max(wa.x, Math.min(wa.x + wa.width - b.width, Math.round(wa.x + (wa.width - b.width) / 2)));
+    const y = Math.max(wa.y, Math.min(wa.y + wa.height - b.height, Math.round(wa.y + (wa.height - b.height) / 2)));
+    lw.setPosition(x, y);
+  } catch { /* ignore */ }
+}
+
 function showHostLogin(entry) {
+  if (loginUiSuppressed) {
+    try { attachHostToMain(entry, false); } catch { /* ignore */ }
+    return;
+  }
   if (!entry.loginWin || entry.loginWin.isDestroyed()) {
+    const size = loginContentSize();
     const lw = new BaseWindow({
-      width: 1000,
-      height: 720,
+      width: size.width,
+      height: size.height,
+      useContentSize: true,
       show: false,
-      frame: false,
-      hasShadow: false,
+      // 用系统标题栏：右上角有关闭按钮，用户随时可以取消登录，不会再出现关不掉的登录框
+      frame: true,
       resizable: false,
+      maximizable: false,
+      minimizable: false,
+      fullscreenable: false,
       movable: true,
       skipTaskbar: true,
       focusable: true,
       backgroundColor: '#101720',
       icon: windowIconPath(),
-      title: '小飞鱼 · 登录',
+      title: (entry.platform === 'yuketang' ? '雨课堂' : '学习通') + ' · 登录',
       parent: win && !win.isDestroyed() ? win : undefined,
     });
     entry.loginWin = lw;
+    entry.loginSize = { width: size.width, height: size.height };
     try { lw.setSkipTaskbar(true); } catch { /* ignore */ }
+    lw.on('close', (e) => {
+      if (entry.loginWin !== lw) return;
+      // 先阻止销毁，把宿主视图摘回主窗口隐藏区，再真正销毁这个登录窗
+      try { e.preventDefault(); } catch { /* ignore */ }
+      entry.loginWin = null;
+      if (entry.attached === 'login') {
+        try { lw.contentView.removeChildView(entry.view); } catch { /* ignore */ }
+        entry.attached = null;
+      }
+      if (entry.mode === 'login') entry.mode = 'hidden';
+      try { attachHostToMain(entry, false); } catch { /* ignore */ }
+      cancelLoginForEntry(entry);
+      setImmediate(() => { try { if (!lw.isDestroyed()) lw.destroy(); } catch { /* ignore */ } });
+    });
     lw.on('closed', () => {
       if (entry.loginWin !== lw) return;
       entry.loginWin = null;
       if (entry.attached === 'login') entry.attached = null;
       if (entry.mode === 'login') entry.mode = 'hidden';
-      // 用户从系统界面把登录窗关掉时，把视图收回到主窗口隐藏区
       try { if (entry.view && !entry.view.webContents.isDestroyed()) attachHostToMain(entry, false); } catch { /* ignore */ }
     });
   }
@@ -717,8 +914,10 @@ function showHostLogin(entry) {
   entry.mode = 'login';
   applyHostZoom(entry, 1);
   try { entry.view.setVisible(true); } catch { /* ignore */ }
-  try { entry.loginWin.setBounds({ x: 120, y: 120, width: 1000, height: 720 }); } catch { /* ignore */ }
-  try { entry.view.setBounds({ x: 0, y: 0, width: 1000, height: 720 }); } catch { /* ignore */ }
+  if (entry.loginSize) {
+    try { entry.view.setBounds({ x: 0, y: 0, width: entry.loginSize.width, height: entry.loginSize.height }); } catch { /* ignore */ }
+  }
+  if (!entry.loginWin.isVisible()) centerLoginWindow(entry.loginWin);
   try { entry.loginWin.show(); entry.loginWin.focus(); } catch { /* ignore */ }
 }
 
@@ -733,11 +932,11 @@ function ensureHostWindow(platform, account, visible, embedded) {
   const key = hostKey(platform, account);
   let entry = hosts.get(key);
   if (!entry) {
-    entry = createHostEntry(key);
+    entry = createHostEntry(key, String(platform), String(account || 'default'));
     hosts.set(key, entry);
     mlog('host view created: ' + key + ' visible=' + !!visible);
   }
-  if (visible) {
+  if (visible && !loginUiSuppressed) {
     if (embedded && canEmbedHuman(platform)) showEmbeddedHuman(entry);
     else showHostLogin(entry);
   }
@@ -750,6 +949,7 @@ function setHostVisible(platform, account, visible, embedded) {
   const entry = hosts.get(key);
   if (!entry) return false;
   if (visible) {
+    if (loginUiSuppressed) return false;
     if (embedded && canEmbedHuman(platform)) showEmbeddedHuman(entry);
     else showHostLogin(entry);
     return true;
@@ -759,6 +959,17 @@ function setHostVisible(platform, account, visible, embedded) {
   destroyLoginWindow(entry);
   attachHostToMain(entry, false);
   return true;
+}
+
+/** 关闭/托盘隐藏/关闭确认框出现前：藏掉并取消所有登录窗，别让子窗口盖住主窗口弹窗。 */
+function cancelAndHideLogins() {
+  for (const [, entry] of hosts) {
+    if (!entry || (entry.mode !== 'login' && !entry.loginWin)) continue;
+    entry.mode = 'hidden';
+    try { destroyLoginWindow(entry); } catch { /* ignore */ }
+    try { attachHostToMain(entry, false); } catch { /* ignore */ }
+  }
+  try { void callCore('session.cancelLogin', {}).catch(() => { /* core 未就绪 */ }); } catch { /* ignore */ }
 }
 
 function destroyHosts() {
@@ -812,12 +1023,12 @@ function createTray() {
   tray = new Tray(img);
   tray.setToolTip('小肥鱼刷课');
   const menu = Menu.buildFromTemplate([
-    { label: '显示主窗口', click: () => { if (win) { win.show(); win.focus(); } } },
+    { label: '显示主窗口', click: () => { loginUiSuppressed = false; if (win) { win.show(); win.focus(); } } },
     { type: 'separator' },
     { label: '退出小肥鱼刷课', click: () => hardQuit('tray menu') },
   ]);
   tray.setContextMenu(menu);
-  tray.on('click', () => { if (win) { win.show(); win.focus(); } });
+  tray.on('click', () => { loginUiSuppressed = false; if (win) { win.show(); win.focus(); } });
 }
 
 /* ---------------- 外观主题 ---------------- */
@@ -914,6 +1125,81 @@ ipcMain.handle('cp:settings.set', (_e, patch) => {
 ipcMain.handle('cp:openPath', (_e, p) => shell.openPath(String(p)));
 ipcMain.handle('cp:copyText', (_e, text) => { clipboard.writeText(String(text || '')); return true; });
 
+/** 设置页手动创建桌面快捷方式；不自动创建，便携版必须指向原始 exe，而不是临时解包目录。 */
+ipcMain.handle('cp:createDesktopShortcut', () => {
+  try {
+    const desktopDir = app.getPath('desktop');
+    const shortcutPath = path.join(desktopDir, '小肥鱼刷课.lnk');
+    const existed = fs.existsSync(shortcutPath);
+    const portable = process.env.PORTABLE_EXECUTABLE_FILE;
+    const target = portable && fs.existsSync(portable) ? portable : process.execPath;
+    const args = app.isPackaged ? '' : '"' + app.getAppPath() + '"';
+    const cwd = app.isPackaged ? path.dirname(target) : app.getAppPath();
+    const icoPath = app.isPackaged
+      ? path.join(process.resourcesPath, 'build', 'icon.ico')
+      : path.join(__dirname, '..', 'build', 'icon.ico');
+    const details = {
+      target,
+      cwd,
+      args,
+      description: '小肥鱼刷课 - 学习通 · 雨课堂，只刷视频不刷题',
+      appUserModelId: 'com.xiaofeiyu.shuake',
+    };
+    if (fs.existsSync(icoPath)) {
+      details.icon = icoPath;
+      details.iconIndex = 0;
+    }
+    const ok = shell.writeShortcutLink(shortcutPath, existed ? 'replace' : 'create', details);
+    if (!ok || !fs.existsSync(shortcutPath)) {
+      return { ok: false, error: '写入桌面快捷方式失败' };
+    }
+    mlog('desktop shortcut ' + (existed ? 'updated' : 'created') + ': ' + shortcutPath + ' -> ' + target);
+    return { ok: true, path: shortcutPath, target, replaced: existed };
+  } catch (e) {
+    mlog('desktop shortcut failed: ' + e);
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+/** 手动清理可重建的网页/代码缓存；不删除登录态、账号、课表、设置、主题和日志。 */
+ipcMain.handle('cp:clearCaches', async () => runCacheClean('manual'));
+
+let uninstallStarted = false;
+/** 一键卸载：启动独立清理脚本，等主进程退出后删除程序、用户数据与桌面快捷方式。 */
+ipcMain.handle('cp:uninstall', () => {
+  if (uninstallStarted) return { ok: false, error: '卸载已在进行中' };
+  if (!app.isPackaged) return { ok: false, error: '开发模式不执行卸载' };
+  try {
+    const portable = process.env.PORTABLE_EXECUTABLE_FILE && fs.existsSync(process.env.PORTABLE_EXECUTABLE_FILE)
+      ? process.env.PORTABLE_EXECUTABLE_FILE : '';
+    const programPath = portable || process.execPath;
+    const targetDir = path.dirname(programPath);
+    let programIsDir = false;
+    try {
+      // 只有目标目录确实是一份完整的小肥鱼应用目录时才删整个目录；普通便携 exe 只删 exe 本身。
+      const pkg = JSON.parse(fs.readFileSync(path.join(targetDir, 'resources', 'app', 'package.json'), 'utf8'));
+      programIsDir = pkg && pkg.name === 'xiaofeiyu';
+    } catch { /* 旁边没有应用的 resources 目录，只删 exe */ }
+    uninstallStarted = true;
+    launchUninstallHelper({
+      pid: process.pid,
+      dataDir: DATA_DIR,
+      programPath,
+      programIsDir,
+      shortcutPath: path.join(app.getPath('desktop'), '小肥鱼刷课.lnk'),
+      logFile: path.join(os.tmpdir(), 'xiaofeiyu-uninstall.log'),
+      showPopup: true,
+      waitMs: 30000,
+    });
+    mlog('uninstall helper launched: program=' + programPath + ' dir=' + programIsDir + ' data=' + DATA_DIR);
+    setTimeout(() => hardQuit('uninstall'), 600);
+    return { ok: true };
+  } catch (e) {
+    uninstallStarted = false;
+    mlog('uninstall helper launch failed: ' + e);
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
 
 /** 诊断用：看看内置浏览器宿主的模式与矩形（embed 时是主窗口内坐标） */
 ipcMain.handle('cp:hostInfo', () => {
@@ -1104,6 +1390,7 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
+    loginUiSuppressed = false;
     if (win && !win.isDestroyed()) {
       if (win.isMinimized()) win.restore();
       win.show();
@@ -1114,12 +1401,21 @@ if (!gotLock) {
   });
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   // 第二个实例没有拿到单实例锁：直接退出，不创建 core，也不创建窗口
   if (!gotLock) return;
   loadSettings();
+  if (!(CDP_PORT_ENV > 0)) {
+    const activePort = await resolveActiveCdpPort();
+    if (activePort > 0) { CDP_PORT = activePort; mlog('cdp port ' + CDP_PORT); }
+  }
   startCore();
   createWindow();
+  if (process.env.CP_DISABLE_CACHE_AUTO !== '1') {
+    // 启动 60 秒后检查一次是否到期；运行期间每小时再检查一次；任务/登录进行中会自动跳过，等下一轮。
+    setTimeout(() => { void maybeAutoCleanCaches(); }, 60000);
+    setInterval(() => { void maybeAutoCleanCaches(); }, 60 * 60 * 1000);
+  }
   // 注意：这里**不建托盘**。只有真的要"隐藏到托盘"时才建（ensureTray）。
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

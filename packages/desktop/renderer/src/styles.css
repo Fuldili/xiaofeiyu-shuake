@@ -278,12 +278,34 @@ button { font: inherit; color: inherit; cursor: pointer; }
 /* ---------------- 课程列表 ---------------- */
 
 .listbar {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px;
   padding: 0 2px 12px; font-size: 12px; color: var(--text-dim);
 }
 
 .checkall { display: flex; align-items: center; gap: 7px; cursor: pointer; }
-.listbar__meta { color: var(--text-faint); }
+.listbar__meta { color: var(--text-faint); margin-left: auto; }
+
+.course-search { position: relative; flex: 0 1 250px; min-width: 190px; }
+.course-search__input {
+  width: 100%; height: 30px; padding: 0 28px 0 11px;
+  border: 1px solid var(--line-soft); border-radius: 8px;
+  background: #10151b; color: var(--text); font-size: 12px; outline: none;
+}
+.course-search__input::placeholder { color: var(--text-faint); }
+.course-search__input:focus { border-color: #35517a; background: #121920; }
+.course-search__input::-webkit-search-cancel-button { display: none; }
+.course-search__clear {
+  position: absolute; right: 5px; top: 50%; transform: translateY(-50%);
+  width: 21px; height: 21px; padding: 0; border: 0; border-radius: 50%;
+  background: transparent; color: var(--text-faint); font-size: 16px; line-height: 19px; cursor: pointer;
+}
+.course-search__clear:hover { color: var(--text); background: rgba(255, 255, 255, .07); }
+.course-search-empty {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  padding: 48px 20px; border: 1px dashed var(--line-soft); border-radius: var(--radius);
+  color: var(--text-faint); font-size: 12px; text-align: center;
+}
+.course-search-empty b { color: var(--text-dim); font-size: 13px; font-weight: 500; }
 
 .courses { display: flex; flex-direction: column; gap: 8px; }
 
@@ -335,6 +357,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .row:last-child { border-bottom: 0; }
 .row__k { color: var(--text-faint); width: 82px; flex: 0 0 auto; }
 .row__v { color: var(--text); word-break: break-all; user-select: text; }
+.row__v--stack { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; flex: 1; min-width: 0; }
 
 .qrbox {
   width: 180px; height: 180px; margin: 18px 0; border-radius: 10px;
@@ -410,6 +433,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .run__ok { color: var(--ok); }
 .run__err { color: var(--err); }
 .run__actions { display: flex; gap: 8px; flex: 0 0 auto; }
+.run__autoresume { width: 172px; }
 .run__rate { width: 132px; }
 
 .run__progress { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-size: 12px; color: var(--text-dim); }
@@ -446,6 +470,13 @@ button { font: inherit; color: inherit; cursor: pointer; }
   border-radius: 12px; padding: 22px 24px;
   box-shadow: 0 24px 70px rgba(0, 0, 0, .6);
 }
+.modal__box--wide { width: 620px; max-width: 92%; }
+.modal__box--wide .modal__actions { gap: 10px; }
+.done-list {
+  margin: 6px 0 10px; padding-left: 20px; max-height: 170px; overflow-y: auto;
+  color: var(--text); font-size: 12px; line-height: 1.7;
+}
+.done-list li { word-break: break-word; }
 
 .modal__title { font-size: 15px; font-weight: 600; margin-bottom: 12px; }
 .modal__body { font-size: 12px; color: var(--text-dim); line-height: 1.95; }
@@ -599,6 +630,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 }
 
 .task__label { font-size: 11px; letter-spacing: 1px; color: var(--text-faint); margin-bottom: 6px; }
+.task__label--list { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.task__jump-hint { font-size: 10px; letter-spacing: 0; font-weight: 400; color: var(--text-faint); opacity: .85; }
 .task__label--course { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .task__node {
@@ -644,6 +677,12 @@ button { font: inherit; color: inherit; cursor: pointer; }
   color: #ffb4b2;
   font-size: 12px;
 }
+.task__yield {
+  padding: 10px 14px; border-radius: 8px;
+  background: rgba(240, 163, 58, .12); border: 1px solid rgba(240, 163, 58, .35);
+  color: #ffd79a; font-size: 12px; line-height: 1.6;
+}
+.task__yield-sub { margin-top: 3px; font-size: 11px; opacity: .8; }
 
 .task__logs { display: flex; flex-direction: column; gap: 8px; flex: 0 0 auto; }
 .task__logbody { max-height: 260px; }
@@ -699,12 +738,29 @@ button { font: inherit; color: inherit; cursor: pointer; }
   display: flex;
   gap: 8px;
   align-items: flex-start;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
   padding: 6px 8px;
   border-radius: 6px;
   font-size: 12px;
   color: var(--text-dim);
   line-height: 1.4;
 }
+.task__group { display: flex; flex-direction: column; gap: 2px; }
+.task__course-label {
+  margin: 8px 4px 2px; padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, .07);
+  font-size: 11px; line-height: 1.4; color: var(--text-faint);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.task__group:first-child .task__course-label { margin-top: 0; padding-top: 2px; border-top: 0; }
+.task__item:hover:not(:disabled) { background: rgba(255, 255, 255, .045); color: var(--text); }
+.task__item:disabled { cursor: default; }
+.task__item--on:hover:not(:disabled) { background: var(--accent-soft); }
 .task__item--done { color: var(--text-faint); }
 .task__item--on {
   background: var(--accent-soft);

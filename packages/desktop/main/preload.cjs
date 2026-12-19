@@ -39,4 +39,7 @@ contextBridge.exposeInMainWorld('cp', {
   openThemeDir: () => ipcRenderer.invoke('cp:theme.openDir'),
   getSettings: () => ipcRenderer.invoke('cp:settings.get'),
   setSettings: (patch) => ipcRenderer.invoke('cp:settings.set', patch),
+  createDesktopShortcut: () => ipcRenderer.invoke('cp:createDesktopShortcut'),
+  clearCachesNow: () => ipcRenderer.invoke('cp:clearCaches'),
+  uninstallApp: () => ipcRenderer.invoke('cp:uninstall'),
 });

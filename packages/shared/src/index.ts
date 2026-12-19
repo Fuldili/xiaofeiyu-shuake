@@ -64,6 +64,16 @@ export interface CourseRef {
   ref: Record<string, string>;
 }
 
+/** 选课列表搜索：按空白分词，所有词都要在课程名/教师/课程 id 里出现（不区分大小写）。 */
+export function filterCourses(courses: CourseRef[], query: string): CourseRef[] {
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return courses;
+  return courses.filter(c => {
+    const hay = [c.name, c.teacher || '', c.id].join('\n').toLowerCase();
+    return tokens.every(t => hay.includes(t));
+  });
+}
+
 export interface Catalog {
   platform: PlatformId;
   account: string;
@@ -180,6 +190,8 @@ export type ErrorCode =
   | 'NOT_FOUND'
   | 'NOT_IMPLEMENTED'
   | 'PLATFORM'
+  | 'LOGIN_CANCELLED'
+  | 'REMOTE_USE'
   | 'TIMEOUT'
   | 'INTERNAL';
 
@@ -210,6 +222,8 @@ export interface TaskNodeEvent {
   title: string;
   ok: boolean;
   reason?: string;
+  /** 手动跳转时被越过的知识点：不执行，只标记 */
+  skipped?: boolean;
 }
 
 /** 开始刷课时发一次：本次要处理的全部知识点（按执行顺序） */
@@ -217,7 +231,15 @@ export interface TaskPlanEvent {
   platform: PlatformId;
   courseId: string;
   courseName: string;
-  nodes: Array<{ key: string; title: string }>;
+  nodes: Array<{ key: string; title: string; courseId: string; courseName: string }>;
+}
+
+/** 任务结束报告里引用一个具体知识点 */
+export interface TaskNodeRef {
+  courseId: string;
+  courseName: string;
+  key: string;
+  title: string;
 }
 
 /** 任务控制器状态（M2 的简化模型：暂停 = 中断，继续 = 重开） */

@@ -136,15 +136,22 @@ async function openHome(session: BrowserSession): Promise<import('playwright-cor
   return page;
 }
 
+/** 只用接口回执判断登录：登录页 URL 本身不会让成功的登录被漏掉。 */
+export function isYuketangAuthProbe(probe: { status?: number; data?: any } | null | undefined): boolean {
+  if (!probe || probe.status !== 200) return false;
+  const data = probe.data;
+  if (!data || typeof data !== 'object') return false;
+  const code = typeof data.errcode === 'number' ? data.errcode : 0;
+  return code === 0;
+}
+
 async function auth(session: BrowserSession, opts: { navigate?: boolean; page?: import('playwright-core').Page } = {}): Promise<AuthState> {
   // 登录流程里必须盯住"用户正在扫码的那个页面"，不能随便取最新的页
   const page = opts.page || (opts.navigate === false ? await session.page() : await openHome(session));
-  if (isLoginUrl(page.url())) return { loggedIn: false };
   const probe = await callApi(page, API_COURSES);
-  const code = probe.data && typeof probe.data.errcode === 'number' ? probe.data.errcode : 0;
-  if (probe.status === 401 || code === 401002 || code === 401) return { loggedIn: false };
+  if (!isYuketangAuthProbe(probe)) return { loggedIn: false };
   const account = await page.evaluate(extractAccount).catch(() => undefined);
-  return { loggedIn: probe.status === 200, account: account || undefined };
+  return { loggedIn: true, account: account || undefined };
 }
 
 async function listCourses(session: BrowserSession): Promise<Catalog> {

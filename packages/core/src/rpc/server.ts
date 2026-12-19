@@ -21,6 +21,7 @@ const handlers: Record<string, Handler> = {
   'catalog.chapters': (p) => service.listChapters((p && p.platform) || 'chaoxing', p || {}),
   'app.checkUpdate': () => service.checkUpdate(),
   'session.login': (p) => service.login(p && p.platform, p || {}),
+  'session.cancelLogin': async (p) => service.cancelLogin(p && p.platform),
   'session.close': (p) => service.closePlatform(p && p.platform),
   'session.openVisible': (p) => service.openVisible((p && p.platform) || 'chaoxing', p && p.url),
   'session.logout': (p) => service.logout(p && p.platform, p && p.account),
@@ -30,6 +31,8 @@ const handlers: Record<string, Handler> = {
   'task.stop': (p) => service.stopTask((p && p.platform) || 'chaoxing'),
   'task.pause': (p) => service.pauseTask((p && p.platform) || 'chaoxing'),
   'task.resume': (p) => service.resumeTask((p && p.platform) || 'chaoxing'),
+  'task.jump': (p) => service.jumpTask((p && p.platform) || 'chaoxing', p && p.courseId, p && p.key),
+  'task.retrySkipped': (p) => service.retryManualSkipped((p && p.platform) || 'chaoxing'),
   'task.state': async (p) => service.getTaskState(p && p.platform),
   'task.estimate': (p) => service.estimateTask(p),
 };

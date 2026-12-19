@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import type { PlatformId, RunState, TaskProgressEvent } from '@cp/shared';
+import type { PlatformId, RunState, TaskProgressEvent, TaskNodeRef } from '@cp/shared';
 import { EV } from '@cp/shared';
 import { CoreError, asCoreError } from './errors';
 import { emit } from './events';
@@ -12,6 +12,8 @@ import type { BrowserSession } from './browser/session';
 import type { Page } from 'playwright-core';
 import { mapLimit } from './util/concurrency';
 import { enqueueOp, bumpEpoch, epochOf, opKey, queueIdle } from './platformOps';
+import { nextRemoteYieldDelayMs, resolvePlanStart } from './planStart';
+import { getCachedSkippedKeys, recordCachedSkippedPoints } from './taskSkipCache';
 import {
   estimateRateKey, liveRemainingSec, planItemSec, planTotalSec,
   type EstimateRateMode,
@@ -50,6 +52,8 @@ export interface TaskPrefs {
   faceCapture?: 'skip' | 'pause';
   rateMode?: 'auto' | number;
   nodeGapSec?: number;
+  /** 检测到用户正在使用时自动等待重试；false = 只暂停等手动继续 */
+  autoResumeAfterUse?: boolean;
 }
 
 export interface StartOptions {
@@ -59,6 +63,10 @@ export interface StartOptions {
   prefs?: TaskPrefs;
   /** 只刷这些知识点（人工指定章节用） */
   onlyKeys?: string[];
+  /** 从某个知识点开始（manual=用户点击跳转，resume=暂停后续刷）；之前的本次知识点显示为跳过 */
+  startAt?: { courseId: string; key: string; reason?: 'manual' | 'resume' };
+  /** 内部重启（跳转/继续/补刷跳过节点）时保留已记录的手动跳过与自动让路计数 */
+  keepSkips?: boolean;
 }
 
 interface AttachmentInfo {
@@ -118,6 +126,35 @@ interface Slot {
   allDone?: boolean;
   remaining?: number;
   humanNotified?: boolean;
+  /** 正在执行手动跳转（旧循环退出时保持 stopping，避免界面闪回选课页） */
+  jumping?: boolean;
+  /** 用户点击跳转而越过的知识点：收尾自检不自动补刷，结束弹窗提醒并让用户选择是否补刷 */
+  manualSkipped?: Map<string, TaskNodeRef>;
+  /** 自检后仍待完成的手动跳过节点（完成报告用） */
+  manualSkippedPending?: TaskNodeRef[];
+  /** 自动补刷后仍未通过的非手动跳过节点 */
+  failedNodes?: TaskNodeRef[];
+  /** 本次收尾自检补刷成功的视频节点数 */
+  selfCheckFixed?: number;
+  /** 自检发现的纯作业/题目节点数（不计入视频失败） */
+  otherPendingCount?: number;
+  /** 收尾自检未能完整跑完时的错误信息 */
+  selfCheckError?: string;
+  /** 任务运行期间见过的节点元数据（courseId::key -> ref） */
+  nodeMeta?: Map<string, TaskNodeRef>;
+  /** 每个节点最近一次运行结果（courseId::key -> 结果） */
+  nodeResults?: Map<string, { ok: boolean; reason?: string }>;
+  /** 当前正在处理的知识点，用于让路后续刷 */
+  currentNode?: TaskNodeRef;
+  /** 最近一次暂停原因 */
+  pauseReason?: 'manual' | 'remote-use';
+  /** 自动续刷目标 */
+  resumeAt?: { courseId: string; key: string };
+  /** 下次自动续刷时间（毫秒时间戳） */
+  autoResumeAt?: number;
+  autoResumeTimer?: ReturnType<typeof setTimeout> | null;
+  /** 因用户正在使用被中断的次数（含自动续刷探测失败） */
+  remoteYieldKicks?: number;
   /** 刷课台实时倒计时；任务结束时在 startTask finally 里清理 */
   remainingTimer?: ReturnType<typeof setInterval> | null;
 }
@@ -131,6 +168,84 @@ function slotOf(platform: PlatformId): Slot {
     slots.set(platform, s);
   }
   return s;
+}
+
+const REMOTE_YIELD_FIRST_MS = Math.max(1000, Number(process.env.CP_YIELD_FIRST_WAIT_MS) || 15 * 60 * 1000);
+const REMOTE_YIELD_MAX_TRIES = 3;
+
+const skipKey = (courseId: string, key: string) => courseId + '::' + key;
+
+function clearAutoResumeTimer(st: Slot): void {
+  if (st.autoResumeTimer) { clearTimeout(st.autoResumeTimer); st.autoResumeTimer = null; }
+  st.autoResumeAt = undefined;
+}
+
+function taskNodeMetaHash(st: Slot): Map<string, TaskNodeRef> {
+  if (!st.nodeMeta) st.nodeMeta = new Map();
+  return st.nodeMeta;
+}
+
+function markRemoteYield(st: Slot, platform: PlatformId, ctrl: AbortController): void {
+  if (ctrl.signal.aborted || st.pauseReason === 'manual') return;
+  st.paused = true;
+  st.pauseReason = 'remote-use';
+  st.lastError = undefined;
+  if (st.currentNode) st.resumeAt = { courseId: st.currentNode.courseId, key: st.currentNode.key };
+  emit(EV.taskLog, { platform, level: 'warn', at: Date.now(), msg: '检测到用户正在使用，暂停刷课；用户停止使用将自动继续刷课' });
+  if (!ctrl.signal.aborted) ctrl.abort();
+}
+
+function pendingTaskReport(st: Slot) {
+  return {
+    manualSkipped: st.manualSkippedPending || [],
+    failedNodes: st.failedNodes || [],
+    selfCheckFixed: st.selfCheckFixed || 0,
+    selfCheckError: st.selfCheckError,
+    otherPendingCount: st.otherPendingCount || 0,
+  };
+}
+
+function scheduleRemoteResume(st: Slot, platform: PlatformId): void {
+  if (st.lastOptions?.prefs?.autoResumeAfterUse === false) {
+    st.autoResumeAt = undefined;
+    emit(EV.taskLog, { platform, level: 'info', at: Date.now(), msg: '自动续刷已关闭：检测到用户正在使用，刷课保持暂停，等你点「继续」' });
+    return;
+  }
+  const kicks = (st.remoteYieldKicks || 0) + 1;
+  st.remoteYieldKicks = kicks;
+  const delay = nextRemoteYieldDelayMs(kicks, REMOTE_YIELD_FIRST_MS, REMOTE_YIELD_MAX_TRIES);
+  if (delay === null) {
+    st.autoResumeAt = undefined;
+    emit(EV.taskLog, { platform, level: 'warn', at: Date.now(), msg: '自动尝试续刷 ' + REMOTE_YIELD_MAX_TRIES + ' 次仍未成功，已保持暂停，请手动点「继续」' });
+    return;
+  }
+  st.autoResumeAt = Date.now() + delay;
+  if (st.autoResumeTimer) clearTimeout(st.autoResumeTimer);
+  st.autoResumeTimer = setTimeout(() => { void autoResumeFromYield(platform); }, delay);
+  emit(EV.taskLog, {
+    platform, level: 'info', at: Date.now(),
+    msg: '已暂停等待用户停用学习通；约 ' + Math.max(1, Math.round(delay / 60000)) + ' 分钟后自动尝试继续（第 ' + kicks + '/' + REMOTE_YIELD_MAX_TRIES + ' 次）',
+  });
+}
+
+async function autoResumeFromYield(platform: PlatformId): Promise<void> {
+  const st = slotOf(platform);
+  st.autoResumeTimer = null;
+  st.autoResumeAt = undefined;
+  if (st.state !== 'paused' || st.pauseReason !== 'remote-use' || !st.lastOptions) return;
+  const base = st.lastOptions;
+  const next: StartOptions = { ...base, courseIds: [...base.courseIds], keepSkips: true, startAt: undefined };
+  if (st.resumeAt) next.startAt = { ...st.resumeAt, reason: 'resume' };
+  emit(EV.taskLog, { platform, level: 'info', at: Date.now(), msg: '自动尝试继续刷课…' });
+  try {
+    await startTask(next);
+  } catch (e) {
+    const err = asCoreError(e);
+    st.state = 'failed';
+    st.lastError = err.message;
+    emit(EV.taskState, { state: 'failed', error: err.message, platform });
+    emit(EV.taskLog, { platform, level: 'error', at: Date.now(), msg: '自动继续失败：' + err.message });
+  }
 }
 
 /** 兼容旧代码的默认槽（只在没传 platform 时用） */
@@ -463,10 +578,11 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
     let loaded = false;
     for (let attempt = 0; attempt < 4 && !loaded; attempt++) {
       try {
-        list.push(await getScan(sessionRef.current, base));
+        list.push(await getScan(sessionRef.current, base, !!opts.startAt));
         loaded = true;
       } catch (e) {
         if (ctrl.signal.aborted) return;
+        if (asCoreError(e).code === 'REMOTE_USE') { markRemoteYield(st, opts.platform, ctrl); return; }
         const msg = asCoreError(e).message;
         let humanMsg: string | null = /验证码|captcha|antispider|人机|滑块|登录态|未登录/i.test(msg) ? msg : null;
         if (!humanMsg) humanMsg = await detectHumanRequired(sessionRef.current, opts.platform).catch(() => null);
@@ -501,10 +617,64 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
     if (!loaded) return;
   }
 
+  // 7 天内已刷完视频/文档/PPT、但只因题目未做仍显示“任务点未完成”的章节：扫描任务点时直接跳过
+  const skipAccount = authStore.activeAccount(opts.platform);
+  const taskSkipKeys = new Map<string, Set<string>>();
+  if (opts.platform === 'chaoxing') {
+    for (const sc of list) {
+      const keys = getCachedSkippedKeys('chaoxing', skipAccount, sc.courseId);
+      taskSkipKeys.set(sc.courseId, keys);
+      if (!keys.size) continue;
+      const before = sc.plan.length;
+      sc.plan = sc.plan.filter(p => !keys.has(p.key));
+      const cut = before - sc.plan.length;
+      if (cut > 0) {
+        emit(EV.taskLog, {
+          platform: opts.platform, level: 'info', at: Date.now(),
+          msg: '缓存：跳过 ' + sc.courseName + ' 的 ' + cut + ' 个任务点（最近 7 天已刷过视频/文档/PPT，仅题目未做）',
+        });
+      }
+    }
+  }
+
   const total = list.reduce((s, x) => s + x.plan.length, 0);
-  let done = 0;
   const estimateRateMode = opts.prefs?.rateMode;
-  let remaining = list.reduce((s, sc) => s + planTotalSec(sc.plan, estimateRateMode), 0);
+  // 从指定知识点开始（手动跳转 manual，或暂停后续刷 resume）；resume 目标已被完成时退回全量
+  let effectiveStartAt = opts.startAt;
+  let resolvedStart: ReturnType<typeof resolvePlanStart>;
+  try {
+    resolvedStart = resolvePlanStart(list, effectiveStartAt);
+  } catch (e) {
+    if (effectiveStartAt?.reason === 'resume') {
+      emit(EV.taskLog, { platform: opts.platform, level: 'info', at: Date.now(), msg: '上次中断的知识点已经不在待完成列表，从剩余内容继续' });
+      effectiveStartAt = undefined;
+      resolvedStart = resolvePlanStart(list, undefined);
+    } else throw e;
+  }
+  const { startCourseIndex, startNodeIndex, skipped: skippedList } = resolvedStart;
+  const startScan = list[startCourseIndex];
+  taskNodeMetaHash(st);
+  for (const sc of list) {
+    for (const p of sc.plan) {
+      const nk = skipKey(sc.courseId, p.key);
+      if (!st.nodeMeta!.has(nk)) st.nodeMeta!.set(nk, { courseId: sc.courseId, courseName: sc.courseName, key: p.key, title: p.title });
+    }
+  }
+  const courseNameById = new Map(list.map(sc => [sc.courseId, sc.courseName]));
+  if (effectiveStartAt?.reason === 'manual') {
+    if (!st.manualSkipped) st.manualSkipped = new Map();
+    for (const s of skippedList) {
+      st.manualSkipped.set(skipKey(s.courseId, s.key), {
+        courseId: s.courseId, courseName: courseNameById.get(s.courseId) || '', key: s.key, title: s.title,
+      });
+    }
+  }
+  // 跳过的前缀不计入预计剩余；done 初始值等于前缀数量，让活动索引落在目标节点
+  let done = skippedList.length;
+  let remaining = list.reduce((sum, sc, ci) => {
+    const plan = ci < startCourseIndex ? [] : (ci === startCourseIndex ? sc.plan.slice(startNodeIndex) : sc.plan);
+    return sum + planTotalSec(plan, estimateRateMode);
+  }, 0);
   // 当前知识点的预计剩余和开始时间；每秒从总剩余里扣实际流逝的时间
   let activeNodeEstimate = 0;
   let activeNodeStartedAt = 0;
@@ -514,32 +684,36 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
 
   st.progress = {
     platform: opts.platform,
-    courseId: list[0] ? list[0].courseId : '',
-    courseName: list[0] ? list[0].courseName : '',
-    done: 0,
+    courseId: startScan ? startScan.courseId : '',
+    courseName: startScan ? startScan.courseName : '',
+    done,
     total,
     current: '准备中',
     remainingSec: Math.round(remaining),
-    courseDone: list[0] ? list[0].done : 0,
-    courseTotal: list[0] ? list[0].total : 0,
-    coursePlanDone: 0,
-    coursePlanTotal: list[0] ? list[0].plan.length : 0,
-    courseIndex: list.length ? 0 : undefined,
+    courseDone: startScan ? startScan.done : 0,
+    courseTotal: startScan ? startScan.total : 0,
+    coursePlanDone: startNodeIndex,
+    coursePlanTotal: startScan ? startScan.plan.length : 0,
+    courseIndex: list.length ? startCourseIndex : undefined,
     courseCount: list.length,
   };
   emit(EV.taskProgress, st.progress);
 
+  const jumpNote = effectiveStartAt && startScan && startScan.plan[startNodeIndex]
+    ? '；' + (effectiveStartAt.reason === 'resume' ? '从上次中断的 ' : '手动跳转到 ') + startScan.courseName + ' · ' + startScan.plan[startNodeIndex].title
+      + (skippedList.length ? '，前面 ' + skippedList.length + ' 个知识点暂不重复执行（收尾自检会核对）' : '')
+    : '';
   emit(EV.taskLog, {
     platform: opts.platform, level: 'info', at: Date.now(),
-    msg: '开始：' + list.length + ' 门课，' + total + ' 个待完成知识点，预计 ' + Math.round(remaining / 60) + ' 分钟',
+    msg: '开始：' + list.length + ' 门课，' + total + ' 个待完成知识点' + jumpNote + '，预计 ' + Math.round(remaining / 60) + ' 分钟',
   });
 
-  // 一次性把计划列表发给界面：刷课台左边那一列就是它
+  // 一次性把计划列表发给界面：刷课台左边那一列就是它（带课程信息，便于多课程分组）
   emit(EV.taskPlan, {
     platform: opts.platform,
-    courseId: list[0] ? list[0].courseId : '',
-    courseName: list[0] ? list[0].courseName : '',
-    nodes: list.flatMap(s => s.plan.map(p => ({ key: p.key, title: p.title }))),
+    courseId: startScan ? startScan.courseId : '',
+    courseName: startScan ? startScan.courseName : '',
+    nodes: list.flatMap(s => s.plan.map(p => ({ key: p.key, title: p.title, courseId: s.courseId, courseName: s.courseName }))),
   });
 
   if (st.remainingTimer) clearInterval(st.remainingTimer);
@@ -553,11 +727,24 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
 
   let consecutiveFail = 0;
   const courseStats = new Map<string, CourseLiveStats>();
-  let currentCourseIndex = 0;
+  for (let ci = 0; ci < list.length; ci++) {
+    const sc = list[ci];
+    const skippedInCourse = ci < startCourseIndex ? sc.plan.length : (ci === startCourseIndex ? startNodeIndex : 0);
+    courseStats.set(sc.courseId, { done: sc.done, total: sc.total, planDone: skippedInCourse, planTotal: sc.plan.length });
+  }
+  let currentCourseIndex = startCourseIndex;
+  for (const p of skippedList) {
+    emit(EV.taskNode, { platform: opts.platform, key: p.key, title: p.title, ok: true, skipped: true, reason: 'skipped' });
+  }
 
   const finishNode = (scan: CourseScan, key: string, title: string, ok: boolean, reason?: string, points = 0) => {
+    const nk = skipKey(scan.courseId, key);
+    if (!st.nodeResults) st.nodeResults = new Map();
+    st.nodeResults.set(nk, { ok, reason });
     if (ok) {
       consecutiveFail = 0;
+      st.manualSkipped?.delete(nk);
+      st.remoteYieldKicks = 0;
       if (st.humanNotified) {
         st.humanNotified = false;
         emit(EV.taskHuman, { platform: opts.platform, reason: '' });
@@ -603,10 +790,29 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
 
   let totalScrubbed = 0;
   let finalRemaining = 0;
+  const recordCompletedWorkNode = (
+    sc: CourseScan, key: string, title: string, r: { ok: boolean; videos: number; docs: number; work: boolean },
+  ) => {
+    if (opts.platform !== 'chaoxing' || !r.ok || !r.work) return;
+    if ((r.videos || 0) <= 0 && (r.docs || 0) <= 0) return;
+    const added = recordCachedSkippedPoints('chaoxing', skipAccount, sc.courseId, [{ key, title: title || key }]);
+    if (added > 0) {
+      emit(EV.taskLog, {
+        platform: opts.platform, level: 'debug', at: Date.now(),
+        msg: '已缓存任务点：' + (title || key) + '（视频/文档已刷，题目未做）',
+      });
+    }
+  };
 
-  for (let courseIndex = 0; courseIndex < list.length; courseIndex++) {
+  for (let courseIndex = startCourseIndex; courseIndex < list.length; courseIndex++) {
     const scan = list[courseIndex];
     if (ctrl.signal.aborted) break;
+    // 跳转目标课程只执行目标及之后的节点；后续课程照常（同时保留调用方传入的 onlyKeys 过滤）
+    let courseOnlyKeys: string[] | undefined = opts.onlyKeys;
+    if (courseIndex === startCourseIndex && effectiveStartAt) {
+      const suffix = scan.plan.slice(startNodeIndex).map(p => p.key);
+      courseOnlyKeys = opts.onlyKeys ? suffix.filter(k => opts.onlyKeys!.includes(k)) : suffix;
+    }
 
     currentCourseIndex = courseIndex;
     const live = courseStats.get(scan.courseId) || { done: scan.done, total: scan.total, planDone: 0, planTotal: scan.plan.length };
@@ -641,6 +847,8 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
             onLog: (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
             onNodeStart: (node) => {
               const p = scan.plan.find(x => x.key === node.knowledgeId);
+              st.currentNode = { courseId: scan.courseId, courseName: scan.courseName, key: node.knowledgeId, title: node.title || node.knowledgeId };
+              st.resumeAt = { courseId: scan.courseId, key: node.knowledgeId };
               activeNodeEstimate = p ? planItemSec(p, estimateRateMode) : 0;
               activeNodeStartedAt = p ? Date.now() : 0;
               if (!st.progress) return;
@@ -656,9 +864,10 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
               emit(EV.taskProgress, st.progress);
             },
             rateMode: opts.prefs?.rateMode,
-            onlyKeys: opts.onlyKeys,
+            onlyKeys: courseOnlyKeys,
             nodeGapMs: opts.prefs?.nodeGapSec ? [opts.prefs.nodeGapSec * 1000, opts.prefs.nodeGapSec * 1000 + 1000] : undefined,
             onNodeFinished: (node: RawNode, result: NodeResult) => {
+              recordCompletedWorkNode(scan, node.knowledgeId, node.title || node.knowledgeId, result);
               const credited = result.ok
                 ? (result.detail || []).filter(v => v.ok && v.reason !== 'already').length + (result.docs || 0)
                 : 0;
@@ -676,9 +885,12 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
           await runYuketang(sessionRef.current, scan.yk as YuketangCourse, {
             max: opts.maxPerCourse,
             signal: ctrl.signal,
+            onlyKeys: courseOnlyKeys,
             onLog: (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
             onNodeStart: (n) => {
               const p = scan.plan.find(x => x.key === n.leafId);
+              st.currentNode = { courseId: scan.courseId, courseName: scan.courseName, key: n.leafId, title: n.title || n.leafId };
+              st.resumeAt = { courseId: scan.courseId, key: n.leafId };
               activeNodeEstimate = p ? planItemSec(p, estimateRateMode) : 0;
               activeNodeStartedAt = p ? Date.now() : 0;
               if (!st.progress) return;
@@ -702,6 +914,7 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
         break;
       } catch (e) {
         if (ctrl.signal.aborted) break;
+        if (asCoreError(e).code === 'REMOTE_USE') { markRemoteYield(st, opts.platform, ctrl); break; }
         const msg = asCoreError(e).message;
         if (attempt >= 3) throw e;
 
@@ -745,80 +958,157 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
     }
   }
 
-  // ===== 收尾自检：把"还有没刷到的视频任务点"找出来补刷 =====
+  // ===== 收尾自检：全量审计所有课程；手动跳过的节点只在报告里提醒，不自动补刷 =====
+  const manualPending: TaskNodeRef[] = [];
+  const failedNodes: TaskNodeRef[] = [];
+  let otherPendingCount = 0;
+  const refOf = (sc: CourseScan, key: string): TaskNodeRef =>
+    st.nodeMeta?.get(skipKey(sc.courseId, key)) || { courseId: sc.courseId, courseName: sc.courseName, key, title: key };
+  const isManualSkip = (sc: CourseScan, key: string) => !!st.manualSkipped?.has(skipKey(sc.courseId, key));
+  const finishReport = () => {
+    if (ctrl.signal.aborted) return;
+    st.manualSkippedPending = manualPending;
+    st.failedNodes = failedNodes;
+    st.selfCheckFixed = st.selfCheckFixed || 0;
+    st.otherPendingCount = otherPendingCount;
+    st.remaining = failedNodes.length;
+    st.allDone = failedNodes.length === 0 && !st.selfCheckError;
+    const manualNote = manualPending.length ? '；手动跳过 ' + manualPending.length + ' 个未刷，可在结束弹窗选择补刷' : '';
+    const workNote = otherPendingCount ? '；另有 ' + otherPendingCount + ' 个作业/题目类任务点未做（不自动处理，不计入失败）' : '';
+    emit(EV.taskLog, {
+      platform: opts.platform, level: failedNodes.length ? 'warn' : 'info', at: Date.now(),
+      msg: failedNodes.length ? '刷课结束：自动补刷后仍有 ' + failedNodes.length + ' 个视频知识点未完成' + manualNote + workNote
+        : '刷课完成：自动处理的视频任务点均已确认' + manualNote + workNote,
+    });
+  };
+
   if (!ctrl.signal.aborted && opts.platform === 'chaoxing') {
     emit(EV.taskLog, { platform: opts.platform, level: 'info', at: Date.now(), msg: '全部课程跑完，开始自检任务点…' });
     try {
-      const { listPendingVideoNodes } = await import('./adapters/chaoxing/runner');
+      const { auditPendingNodes } = await import('./adapters/chaoxing/runner');
       for (let ci = 0; ci < list.length; ci++) {
         const sc = list[ci];
         if (ctrl.signal.aborted) break;
         const cpi = String((sc.cx as any)?.cpi || '');
-        const pending = await listPendingVideoNodes(sessionRef.current, sc.cx as ChaoxingCourse, cpi, (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }));
+        const cached = taskSkipKeys.get(sc.courseId) || new Set<string>();
+        const recordAuditWorkCache = (keys: string[]) => {
+          const fresh = keys.filter(k => !isManualSkip(sc, k));
+          if (!fresh.length) return;
+          const points = fresh.map(k => ({ key: k, title: refOf(sc, k).title }));
+          recordCachedSkippedPoints('chaoxing', skipAccount, sc.courseId, points);
+        };
+        const audit = await auditPendingNodes(sessionRef.current, sc.cx as ChaoxingCourse, cpi, (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }));
+        let pending = audit.videoKeys.filter(k => !cached.has(k));
+        let otherKeys = audit.workKeys.filter(k => !cached.has(k));
+        let cacheWorkKeys = audit.cacheWorkKeys.filter(k => !cached.has(k));
+        let manualKeys = pending.filter(k => isManualSkip(sc, k));
+        let autoPending = pending.filter(k => !isManualSkip(sc, k));
         if (!pending.length) {
-          emit(EV.taskLog, { platform: opts.platform, level: 'info', at: Date.now(), msg: '自检：' + sc.courseName + ' 视频任务点都已完成' });
+          otherPendingCount += otherKeys.length;
+          recordAuditWorkCache(cacheWorkKeys);
+          emit(EV.taskLog, {
+            platform: opts.platform, level: 'info', at: Date.now(),
+            msg: '自检：' + sc.courseName + ' 视频任务点都已完成'
+              + (otherKeys.length ? '；另有 ' + otherKeys.length + ' 个作业/题目类任务点未做（不自动处理，不计入视频失败）' : ''),
+          });
           continue;
         }
-        emit(EV.taskLog, {
-          platform: opts.platform, level: 'warn', at: Date.now(),
-          msg: '自检：' + sc.courseName + ' 还有 ' + pending.length + ' 个知识点的视频没刷到，补刷一遍',
-        });
-        totalScrubbed += pending.length;
-        const live = courseStats.get(sc.courseId) || { done: sc.done, total: sc.total, planDone: 0, planTotal: sc.plan.length };
-        const selfTotal = opts.maxPerCourse ? Math.min(pending.length, opts.maxPerCourse) : pending.length;
-        let selfDone = 0;
-        currentCourseIndex = ci;
-        st.progress = {
-          ...(st.progress as TaskProgressEvent),
-          platform: opts.platform, courseId: sc.courseId, courseName: sc.courseName,
-          current: '自检补刷', video: undefined,
-          courseDone: live.done, courseTotal: live.total,
-          coursePlanDone: 0, coursePlanTotal: selfTotal,
-          courseIndex: ci, courseCount: list.length,
-          remainingSec: Math.round(currentRemainingSec()),
-        };
-        emit(EV.taskProgress, st.progress);
-        await runChaoxing(sessionRef.current, sc.cx as ChaoxingCourse, {
-          signal: ctrl.signal,
-          max: opts.maxPerCourse,
-          onlyKeys: pending,
-          onLog: (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
-          onNodeFinished: (node, result) => {
-            if (result.reason !== 'aborted') selfDone++;
-            if (result.ok) {
-              const credited = (result.detail || []).filter(v => v.ok && v.reason !== 'already').length + (result.docs || 0);
-              live.done = live.total > 0 ? Math.min(live.total, live.done + credited) : live.done + credited;
-            }
-            if (st.progress && st.progress.courseId === sc.courseId) {
-              st.progress = {
-                ...st.progress,
-                courseDone: live.done, coursePlanDone: Math.min(selfTotal, selfDone),
-                current: node.title || node.knowledgeId, video: undefined,
-              };
-              emit(EV.taskProgress, st.progress);
-            }
-          },
-          rateMode: 2,
-        }).catch(() => { });
-        const again = await listPendingVideoNodes(sessionRef.current, sc.cx as ChaoxingCourse, cpi, () => { }).catch(() => [] as string[]);
-        finalRemaining += again.length;
-        emit(EV.taskLog, {
-          platform: opts.platform, level: again.length ? 'warn' : 'info', at: Date.now(),
-          msg: '自检：补刷后仍未完成 ' + again.length + ' 个视频知识点' + (again.length ? '（可能被限制或要人工处理）' : '，全部搞定'),
-        });
+        if (manualKeys.length) {
+          emit(EV.taskLog, { platform: opts.platform, level: 'warn', at: Date.now(), msg: '自检：' + sc.courseName + ' 有 ' + manualKeys.length + ' 个手动跳过的知识点未刷，不会自动补刷' });
+        }
+        for (let round = 0; round < 2 && autoPending.length && !ctrl.signal.aborted; round++) {
+          emit(EV.taskLog, {
+            platform: opts.platform, level: 'warn', at: Date.now(),
+            msg: (round === 0 ? '自检：' : '自检第二轮：') + sc.courseName + ' 还有 ' + autoPending.length + ' 个自动处理范围内的视频没完成，补刷一遍',
+          });
+          totalScrubbed += autoPending.length;
+          const live = courseStats.get(sc.courseId) || { done: sc.done, total: sc.total, planDone: 0, planTotal: sc.plan.length };
+          const selfTotal = opts.maxPerCourse ? Math.min(autoPending.length, opts.maxPerCourse) : autoPending.length;
+          let selfDone = 0;
+          currentCourseIndex = ci;
+          st.progress = {
+            ...(st.progress as TaskProgressEvent),
+            platform: opts.platform, courseId: sc.courseId, courseName: sc.courseName,
+            current: '自检补刷', video: undefined,
+            courseDone: live.done, courseTotal: live.total,
+            coursePlanDone: 0, coursePlanTotal: selfTotal,
+            courseIndex: ci, courseCount: list.length,
+            remainingSec: Math.round(currentRemainingSec()),
+          };
+          emit(EV.taskProgress, st.progress);
+          await runChaoxing(sessionRef.current, sc.cx as ChaoxingCourse, {
+            signal: ctrl.signal,
+            max: opts.maxPerCourse,
+            onlyKeys: autoPending,
+            onLog: (level, msg) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
+            onNodeStart: (node) => {
+              st.currentNode = { courseId: sc.courseId, courseName: sc.courseName, key: node.knowledgeId, title: node.title || node.knowledgeId };
+              st.resumeAt = { courseId: sc.courseId, key: node.knowledgeId };
+            },
+            onNodeFinished: (node, result) => {
+              const nk = skipKey(sc.courseId, node.knowledgeId);
+              recordCompletedWorkNode(sc, node.knowledgeId, node.title || node.knowledgeId, result);
+              if (!st.nodeResults) st.nodeResults = new Map();
+              st.nodeResults.set(nk, { ok: result.ok, reason: result.reason });
+              if (result.reason !== 'aborted') selfDone++;
+              if (result.ok) {
+                st.manualSkipped?.delete(nk);
+                st.remoteYieldKicks = 0;
+                const credited = (result.detail || []).filter(v => v.ok && v.reason !== 'already').length + (result.docs || 0);
+                live.done = live.total > 0 ? Math.min(live.total, live.done + credited) : live.done + credited;
+              }
+              if (st.progress && st.progress.courseId === sc.courseId) {
+                st.progress = {
+                  ...st.progress,
+                  courseDone: live.done, coursePlanDone: Math.min(selfTotal, selfDone),
+                  current: node.title || node.knowledgeId, video: undefined,
+                };
+                emit(EV.taskProgress, st.progress);
+              }
+            },
+            rateMode: 2,
+          }).catch((err) => { if (asCoreError(err).code === 'REMOTE_USE') throw err; });
+          let after: string[] = [];
+          try {
+            const afterAudit = await auditPendingNodes(sessionRef.current, sc.cx as ChaoxingCourse, cpi, () => { });
+            after = afterAudit.videoKeys.filter(k => !cached.has(k));
+            otherKeys = afterAudit.workKeys.filter(k => !cached.has(k));
+            cacheWorkKeys = afterAudit.cacheWorkKeys.filter(k => !cached.has(k));
+          } catch (err) {
+            if (asCoreError(err).code === 'REMOTE_USE') throw err;
+            emit(EV.taskLog, { platform: opts.platform, level: 'warn', at: Date.now(), msg: '自检：' + sc.courseName + ' 复查失败：' + asCoreError(err).message });
+            break;
+          }
+          const afterSet = new Set(after);
+          const fixed = autoPending.filter(k => !afterSet.has(k)).length;
+          st.selfCheckFixed = (st.selfCheckFixed || 0) + fixed;
+          const nextAuto = after.filter(k => !isManualSkip(sc, k));
+          const progressed = fixed > 0 || nextAuto.length < autoPending.length;
+          pending = after;
+          autoPending = nextAuto;
+          manualKeys = pending.filter(k => isManualSkip(sc, k));
+          emit(EV.taskLog, {
+            platform: opts.platform, level: autoPending.length ? 'warn' : 'info', at: Date.now(),
+            msg: '自检：' + sc.courseName + ' 第 ' + (round + 1) + ' 轮补刷完成，补齐 ' + fixed + ' 个，仍有 ' + autoPending.length + ' 个未完成',
+          });
+          if (!progressed) break;
+        }
+        failedNodes.push(...pending.filter(k => !isManualSkip(sc, k)).map(k => refOf(sc, k)));
+        manualPending.push(...pending.filter(k => isManualSkip(sc, k)).map(k => refOf(sc, k)));
+        recordAuditWorkCache(cacheWorkKeys);
+        otherPendingCount += otherKeys.length;
       }
     } catch (e) {
-      emit(EV.taskLog, { platform: opts.platform, level: 'warn', at: Date.now(), msg: '自检失败：' + asCoreError(e).message });
+      if (asCoreError(e).code === 'REMOTE_USE') markRemoteYield(st, opts.platform, ctrl);
+      else {
+        st.selfCheckError = asCoreError(e).message;
+        emit(EV.taskLog, { platform: opts.platform, level: 'warn', at: Date.now(), msg: '自检失败：' + asCoreError(e).message });
+      }
     }
-    emit(EV.taskLog, {
-      platform: opts.platform, level: 'info', at: Date.now(),
-      msg: finalRemaining === 0 ? '刷课完成，所有视频任务点都已确认' : '刷课结束，仍有 ' + finalRemaining + ' 个视频知识点未完成',
-    });
-    st.allDone = finalRemaining === 0;
-    st.remaining = finalRemaining;
+    finishReport();
   }
 
-  // 雨课堂：同样做一遍收尾自检（按 leaf 进度补刷）
+  // 雨课堂：同样做全量收尾自检（按 leaf 进度补刷；手动跳过只报告）
   if (!ctrl.signal.aborted && opts.platform === 'yuketang') {
     emit(EV.taskLog, { platform: opts.platform, level: 'info', at: Date.now(), msg: '全部课程跑完，开始自检视频进度…' });
     try {
@@ -826,63 +1116,94 @@ async function runLoop(sessionRef: { current: BrowserSession }, opts: StartOptio
       for (let ci = 0; ci < list.length; ci++) {
         const sc = list[ci];
         if (ctrl.signal.aborted) break;
-        const ch = await fetchChapter(sessionRef.current, { classroomId: String((sc.yk as any)?.classroomId || sc.courseId), name: sc.courseName });
-        const todo = ch.leaves.filter(l => l.progress < 0.9);
-        if (!todo.length) {
+        const ykCourse = { classroomId: String((sc.yk as any)?.classroomId || sc.courseId), name: sc.courseName };
+        let ch = await fetchChapter(sessionRef.current, ykCourse);
+        let pendingLeaves = ch.leaves.filter(l => l.progress < 0.9);
+        let manualLeaves = pendingLeaves.filter(l => isManualSkip(sc, l.id));
+        let autoLeaves = pendingLeaves.filter(l => !isManualSkip(sc, l.id));
+        if (!pendingLeaves.length) {
           emit(EV.taskLog, { platform: opts.platform, level: 'info', at: Date.now(), msg: '自检：' + sc.courseName + ' 视频都已完成' });
           continue;
         }
-        emit(EV.taskLog, {
-          platform: opts.platform, level: 'warn', at: Date.now(),
-          msg: '自检：' + sc.courseName + ' 还有 ' + todo.length + ' 个视频没完成，补刷一遍',
-        });
-        const live = courseStats.get(sc.courseId) || { done: sc.done, total: sc.total, planDone: 0, planTotal: sc.plan.length };
-        const selfTotal = opts.maxPerCourse ? Math.min(todo.length, opts.maxPerCourse) : todo.length;
-        let selfDone = 0;
-        currentCourseIndex = ci;
-        st.progress = {
-          ...(st.progress as TaskProgressEvent),
-          platform: opts.platform, courseId: sc.courseId, courseName: sc.courseName,
-          current: '自检补刷', video: undefined,
-          courseDone: live.done, courseTotal: live.total,
-          coursePlanDone: 0, coursePlanTotal: selfTotal,
-          courseIndex: ci, courseCount: list.length,
-          remainingSec: Math.round(currentRemainingSec()),
-        };
-        emit(EV.taskProgress, st.progress);
-        await runCourse(sessionRef.current, { classroomId: String((sc.yk as any)?.classroomId || sc.courseId), name: sc.courseName }, {
-          signal: ctrl.signal,
-          max: opts.maxPerCourse,
-          onLog: (level: any, msg: any) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
-          onNodeFinished: (leaf, ok, reason) => {
-            if (reason !== 'aborted') selfDone++;
-            if (ok) live.done = live.total > 0 ? Math.min(live.total, live.done + 1) : live.done + 1;
-            if (st.progress && st.progress.courseId === sc.courseId) {
-              st.progress = {
-                ...st.progress,
-                courseDone: live.done, coursePlanDone: Math.min(selfTotal, selfDone),
-                current: leaf.name || leaf.id, video: undefined,
-              };
-              emit(EV.taskProgress, st.progress);
-            }
-          },
-        }).catch(() => { });
-        const after = await fetchChapter(sessionRef.current, { classroomId: String((sc.yk as any)?.classroomId || sc.courseId), name: sc.courseName }).catch(() => null);
-        const left = after ? after.leaves.filter(l => l.progress < 0.9).length : 0;
-        finalRemaining += left;
-        emit(EV.taskLog, {
-          platform: opts.platform, level: left ? 'warn' : 'info', at: Date.now(),
-          msg: '自检：补刷后还剩 ' + left + ' 个视频未完成',
-        });
+        if (manualLeaves.length) {
+          emit(EV.taskLog, { platform: opts.platform, level: 'warn', at: Date.now(), msg: '自检：' + sc.courseName + ' 有 ' + manualLeaves.length + ' 个手动跳过的知识点未刷，不会自动补刷' });
+        }
+        for (let round = 0; round < 2 && autoLeaves.length && !ctrl.signal.aborted; round++) {
+          const todo = autoLeaves.map(l => l.id);
+          emit(EV.taskLog, {
+            platform: opts.platform, level: 'warn', at: Date.now(),
+            msg: (round === 0 ? '自检：' : '自检第二轮：') + sc.courseName + ' 还有 ' + todo.length + ' 个自动处理范围内的视频没完成，补刷一遍',
+          });
+          const live = courseStats.get(sc.courseId) || { done: sc.done, total: sc.total, planDone: 0, planTotal: sc.plan.length };
+          const selfTotal = opts.maxPerCourse ? Math.min(todo.length, opts.maxPerCourse) : todo.length;
+          let selfDone = 0;
+          currentCourseIndex = ci;
+          st.progress = {
+            ...(st.progress as TaskProgressEvent),
+            platform: opts.platform, courseId: sc.courseId, courseName: sc.courseName,
+            current: '自检补刷', video: undefined,
+            courseDone: live.done, courseTotal: live.total,
+            coursePlanDone: 0, coursePlanTotal: selfTotal,
+            courseIndex: ci, courseCount: list.length,
+            remainingSec: Math.round(currentRemainingSec()),
+          };
+          emit(EV.taskProgress, st.progress);
+          await runCourse(sessionRef.current, ykCourse, {
+            signal: ctrl.signal,
+            max: opts.maxPerCourse,
+            onlyKeys: todo,
+            onLog: (level: any, msg: any) => emit(EV.taskLog, { platform: opts.platform, level, msg, at: Date.now() }),
+            onNodeStart: (n) => {
+              st.currentNode = { courseId: sc.courseId, courseName: sc.courseName, key: n.leafId, title: n.title || n.leafId };
+              st.resumeAt = { courseId: sc.courseId, key: n.leafId };
+            },
+            onNodeFinished: (leaf, ok, reason) => {
+              if (reason !== 'aborted') selfDone++;
+              if (ok) { st.remoteYieldKicks = 0; live.done = live.total > 0 ? Math.min(live.total, live.done + 1) : live.done + 1; }
+              if (st.progress && st.progress.courseId === sc.courseId) {
+                st.progress = {
+                  ...st.progress,
+                  courseDone: live.done, coursePlanDone: Math.min(selfTotal, selfDone),
+                  current: leaf.name || leaf.id, video: undefined,
+                };
+                emit(EV.taskProgress, st.progress);
+              }
+            },
+          }).catch((err) => { if (asCoreError(err).code === 'REMOTE_USE') throw err; });
+          const after = await fetchChapter(sessionRef.current, ykCourse).catch((err) => {
+            if (asCoreError(err).code === 'REMOTE_USE') throw err;
+            emit(EV.taskLog, { platform: opts.platform, level: 'warn', at: Date.now(), msg: '自检：' + sc.courseName + ' 复查失败：' + asCoreError(err).message });
+            return null;
+          });
+          if (!after) break;
+          const afterPending = after.leaves.filter(l => l.progress < 0.9);
+          const afterSet = new Set(afterPending.map(l => l.id));
+          const fixed = todo.filter(id => !afterSet.has(id)).length;
+          st.selfCheckFixed = (st.selfCheckFixed || 0) + fixed;
+          const nextAuto = afterPending.filter(l => !isManualSkip(sc, l.id));
+          const progressed = fixed > 0 || nextAuto.length < autoLeaves.length;
+          pendingLeaves = afterPending;
+          autoLeaves = nextAuto;
+          manualLeaves = pendingLeaves.filter(l => isManualSkip(sc, l.id));
+          emit(EV.taskLog, {
+            platform: opts.platform, level: autoLeaves.length ? 'warn' : 'info', at: Date.now(),
+            msg: '自检：' + sc.courseName + ' 第 ' + (round + 1) + ' 轮补刷完成，补齐 ' + fixed + ' 个，仍有 ' + autoLeaves.length + ' 个未完成',
+          });
+          if (!progressed) break;
+        }
+        failedNodes.push(...pendingLeaves.filter(l => !isManualSkip(sc, l.id)).map(l => refOf(sc, l.id)));
+        manualPending.push(...pendingLeaves.filter(l => isManualSkip(sc, l.id)).map(l => refOf(sc, l.id)));
       }
     } catch (e) {
-      emit(EV.taskLog, { platform: opts.platform, level: 'warn', at: Date.now(), msg: '自检失败：' + asCoreError(e).message });
+      if (asCoreError(e).code === 'REMOTE_USE') markRemoteYield(st, opts.platform, ctrl);
+      else {
+        st.selfCheckError = asCoreError(e).message;
+        emit(EV.taskLog, { platform: opts.platform, level: 'warn', at: Date.now(), msg: '自检失败：' + asCoreError(e).message });
+      }
     }
-    st.allDone = finalRemaining === 0;
-    st.remaining = finalRemaining;
+    finishReport();
   }
 }
-
 export async function startTask(opts: StartOptions): Promise<void> {
   const st = slotOf(opts.platform);
   // 只挡同平台：学习通在刷的时候，雨课堂可以另开一个任务
@@ -898,9 +1219,31 @@ export async function startTask(opts: StartOptions): Promise<void> {
 
   st.lastOptions = { ...opts, courseIds: [...opts.courseIds] };
   st.paused = false;
+  st.jumping = false;
   st.lastError = undefined;
   st.progress = null;
   st.humanNotified = false;
+  clearAutoResumeTimer(st);
+  st.pauseReason = undefined;
+  st.currentNode = undefined;
+  st.resumeAt = undefined;
+  st.manualSkippedPending = [];
+  st.failedNodes = [];
+  st.selfCheckFixed = 0;
+  st.otherPendingCount = 0;
+  st.selfCheckError = undefined;
+  st.allDone = undefined;
+  st.remaining = undefined;
+  if (!opts.keepSkips) {
+    st.manualSkipped = new Map();
+    st.remoteYieldKicks = 0;
+    st.nodeMeta = new Map();
+    st.nodeResults = new Map();
+  } else {
+    if (!st.manualSkipped) st.manualSkipped = new Map();
+    if (!st.nodeMeta) st.nodeMeta = new Map();
+    if (!st.nodeResults) st.nodeResults = new Map();
+  }
 
   // 同平台的后台操作（进度同步/估算）先收尾；让长同步尽快让位，另一个平台的任务不会互相等
   const opK = opKey(opts.platform, authStore.activeAccount(opts.platform));
@@ -954,12 +1297,15 @@ export async function startTask(opts: StartOptions): Promise<void> {
   st.loopPromise = (async () => {
     try {
       await runLoop(sessionRef, snapshot, ctrl);
-      if (ctrl.signal.aborted) st.state = st.paused ? 'paused' : (st.lastError ? 'failed' : 'idle');
+      if (st.jumping) st.state = 'stopping';
+      else if (ctrl.signal.aborted) st.state = st.paused ? 'paused' : (st.lastError ? 'failed' : 'idle');
       else st.state = 'done';
     } catch (e) {
       const err = asCoreError(e);
       if (err.code === 'NEED_LOGIN') warn('task', '运行中判定未登录（账号记录保留）');
-      if (ctrl.signal.aborted) {
+      if (st.jumping) {
+        st.state = 'stopping';
+      } else if (ctrl.signal.aborted) {
         st.state = st.paused ? 'paused' : (st.lastError ? 'failed' : 'idle');
       } else {
         st.state = 'failed';
@@ -975,13 +1321,17 @@ export async function startTask(opts: StartOptions): Promise<void> {
       }
       await pool.release(platform, authStore.activeAccount(platform)).catch(() => { });
       st.loopPromise = null;
+      if (st.state === 'paused' && st.pauseReason === 'remote-use') scheduleRemoteResume(st, platform);
       // 结束事件带上自检结论，界面据此弹"刷完了"
       emit(EV.taskState, {
         state: st.state,
         error: st.lastError,
         platform: opts.platform,
-        allDone: st.state === 'done' ? (st.remaining ?? 0) === 0 : undefined,
+        allDone: st.state === 'done' ? !!st.allDone : undefined,
         remaining: st.remaining,
+        pauseReason: st.state === 'paused' ? st.pauseReason : undefined,
+        autoResumeAt: st.state === 'paused' ? st.autoResumeAt : undefined,
+        ...pendingTaskReport(st),
       });
       info('task', platform + ' 结束 state=' + st.state + (st.lastError ? ' error=' + st.lastError : ''));
     }
@@ -993,11 +1343,14 @@ export async function pauseTask(platform: PlatformId): Promise<void> {
   if (!st.controller || st.state !== 'running') {
     throw new CoreError('PLATFORM', '当前没有在跑的任务');
   }
+  clearAutoResumeTimer(st);
   st.paused = true;
   st.state = 'paused';
+  st.pauseReason = 'manual';
+  if (st.currentNode) st.resumeAt = { courseId: st.currentNode.courseId, key: st.currentNode.key };
   st.controller.abort();
   emit(EV.taskLog, { platform, level: 'warn', msg: '已暂停，继续时会重新扫描进度', at: Date.now() });
-  emit(EV.taskState, { state: st.state, platform });
+  emit(EV.taskState, { state: st.state, platform, pauseReason: 'manual', ...pendingTaskReport(st) });
   info('task', platform + ' 已暂停');
 }
 
@@ -1006,9 +1359,73 @@ export async function resumeTask(platform: PlatformId): Promise<void> {
   if (st.state !== 'paused' || !st.lastOptions) {
     throw new CoreError('PLATFORM', '当前没有暂停中的任务');
   }
-  const opts = st.lastOptions;
+  clearAutoResumeTimer(st);
+  const opts: StartOptions = { ...st.lastOptions, courseIds: [...st.lastOptions.courseIds], keepSkips: true, startAt: undefined };
+  if (st.resumeAt) opts.startAt = { ...st.resumeAt, reason: 'resume' };
+  st.pauseReason = undefined;
+  st.remoteYieldKicks = 0;
   if (st.loopPromise) await st.loopPromise.catch(() => { });
   await startTask(opts);
+}
+
+export async function jumpTask(platform: PlatformId, courseId: string, key: string): Promise<void> {
+  const st = slotOf(platform);
+  if (!st.lastOptions) throw new CoreError('PLATFORM', '当前没有可跳转的任务');
+  if (!st.controller || (st.state !== 'running' && st.state !== 'paused')) {
+    throw new CoreError('PLATFORM', '当前任务不在运行或暂停状态');
+  }
+  if (!courseId || !key) throw new CoreError('PLATFORM', '缺少要跳转的知识点');
+  const nextOpts: StartOptions = {
+    ...st.lastOptions,
+    courseIds: [...st.lastOptions.courseIds],
+    startAt: { courseId, key, reason: 'manual' },
+    keepSkips: true,
+  };
+  clearAutoResumeTimer(st);
+  st.pauseReason = undefined;
+  st.remoteYieldKicks = 0;
+  st.paused = false;
+  st.jumping = true;
+  st.state = 'stopping';
+  emit(EV.taskState, { state: st.state, platform });
+  emit(EV.taskLog, { platform, level: 'info', msg: '准备跳转到手动选择的知识点，正在停下当前任务…', at: Date.now() });
+  st.controller.abort();
+  const killer = setTimeout(() => { void pool.release(platform, authStore.activeAccount(platform)).catch(() => { }); }, 2500);
+  try {
+    if (st.loopPromise) await st.loopPromise.catch(() => { });
+  } finally {
+    clearTimeout(killer);
+  }
+  await sleep(200);
+  st.jumping = false;
+  st.state = 'idle'; // 不额外发 idle 事件，界面留在刷课台等待新任务 running
+  try {
+    await startTask(nextOpts);
+  } catch (e) {
+    const err = asCoreError(e);
+    st.state = 'failed';
+    st.lastError = err.message;
+    emit(EV.taskState, { state: 'failed', platform, error: err.message });
+    throw err;
+  }
+}
+
+/** 完成弹窗里用户选择补刷手动跳过的知识点：把这些节点重新纳入普通刷课，失败时照常自检。 */
+export async function retryManualSkipped(platform: PlatformId): Promise<void> {
+  const st = slotOf(platform);
+  if (st.state === 'running' || st.state === 'stopping') {
+    throw new CoreError('BUSY', platform + ' 已有任务在跑', '先等当前任务结束');
+  }
+  if (!st.lastOptions) throw new CoreError('PLATFORM', '当前没有可补刷的任务');
+  const skipped = [...(st.manualSkipped?.values() || [])];
+  if (!skipped.length) throw new CoreError('PLATFORM', '没有手动跳过的知识点需要补刷');
+  const courseIds = st.lastOptions.courseIds.filter(id => skipped.some(x => x.courseId === id));
+  const onlyKeys = [...new Set(skipped.map(x => x.key))];
+  for (const x of skipped) st.manualSkipped!.delete(skipKey(x.courseId, x.key));
+  clearAutoResumeTimer(st);
+  st.pauseReason = undefined;
+  st.remoteYieldKicks = 0;
+  await startTask({ ...st.lastOptions, courseIds, onlyKeys, startAt: undefined, keepSkips: true });
 }
 
 export async function stopTask(platform: PlatformId): Promise<void> {
@@ -1018,6 +1435,8 @@ export async function stopTask(platform: PlatformId): Promise<void> {
     emit(EV.taskState, { state: st.state, platform });
     return;
   }
+  clearAutoResumeTimer(st);
+  st.pauseReason = undefined;
   st.state = 'stopping';
   emit(EV.taskState, { state: st.state, platform });
   st.paused = false;
